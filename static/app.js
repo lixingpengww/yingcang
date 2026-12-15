@@ -85,7 +85,6 @@ function toast(text, actionLabel = '', actionFn = null) {
 }
 function showLogin() {
   signedIn = false; clearInterval(jobTimer); clearInterval(discoverTimer); clearTimeout(searchTimer); clearInterval(qrTimer); clearInterval(baiduQrTimer); clearInterval(p115QrTimer);
-  if ($('mini-hud')) $('mini-hud').hidden = true;
   $('app-view').hidden = true; $('login-view').hidden = false;
 }
 async function api(path, data) {
@@ -116,7 +115,6 @@ function view(name, updateHash = true) {
   if (name === 'library') loadLibrary();
   if (name === 'watchlist') refreshStudio().catch(() => {});
   if (name === 'search' && !hasActiveSearch && window.innerWidth > 700) $('movie-query').focus();
-  updateMiniHud();
   window.scrollTo({top:0,behavior:'instant'});
 }
 function openlistBase() { return 'http://' + location.hostname + ':5244'; }
@@ -992,22 +990,6 @@ function batchCard(groupJobs, virtualKey = '') {
   }
   card.append(body); return card;
 }
-function updateMiniHud() {
-  const hud = $('mini-hud');
-  if (!hud) return;
-  const active = currentJobs.filter(j => activeStates.includes(j.status));
-  if (!signedIn || !active.length || currentViewName === 'downloads') {
-    hud.hidden = true;
-    return;
-  }
-  const running = active.find(j => ['downloading','exporting','saving'].includes(j.status)) || active[0];
-  const speed = active.reduce((a, j) => a + (Number(j.speed) || 0), 0);
-  const p = Math.min(100, Math.max(0, Number(running.status === 'exporting' ? running.export_progress : running.progress) || 0));
-  const label = running.batch_title || running.title || running.filename;
-  $('mini-hud-title').textContent = label + (active.length > 1 ? '（' + active.length + ' 项进行中）' : '');
-  $('mini-hud-meta').textContent = p.toFixed(1) + '% · ' + (speed ? bytes(speed) + '/s' : (states[running.status] || '处理中'));
-  hud.hidden = false;
-}
 function renderJobs() {
   const active=currentJobs.filter(j=>activeStates.includes(j.status));
   const groups=[], byKey=new Map();
@@ -1028,7 +1010,6 @@ function renderJobs() {
   const visible=groups.filter(g=>jobFilter==='all' || (jobFilter==='active'?g.items.some(j=>activeStates.includes(j.status)):g.items.every(j=>j.status==='complete')));
   $('jobs-list').replaceChildren(...visible.map(g=>g.batch && g.items.length >= 2 ? batchCard(g.items, g.key) : jobCard(g.items[0])));
   $('jobs-empty').hidden=!!visible.length;
-  updateMiniHud();
 }
 async function refreshJobs(){const r=await api('/api/jobs');currentJobs=r.jobs || [];renderJobs();$('refresh-label').textContent='更新于 '+new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});}
 function renderContinueWatching(){
@@ -1420,7 +1401,6 @@ $('follow-form').addEventListener('submit',async e=>{
 $('detail-search-btn').addEventListener('click',()=>{if(!detailMovie)return;const m=detailMovie;$('detail-dialog').close();beginSearch(m.title+(m.year?' '+m.year:''));});
 $('detail-watch-btn').addEventListener('click',()=>{if(!detailMovie)return;const m=detailMovie;$('detail-dialog').close();openWatchDialog(m);});
 $('detail-play-btn').addEventListener('click',()=>{if(!detailMovie || !detailMovie.library_path)return;const m=detailMovie;$('detail-dialog').close();openLibraryPlayer({title:m.title,year:m.year,path:m.library_path,media_type:m.kind || 'movie'});});
-$('mini-hud-go').addEventListener('click',()=>view('downloads'));
 if($('library-search'))$('library-search').addEventListener('input',()=>{librarySearch=$('library-search').value.trim().toLowerCase();renderLibrary();});
 $('check-magnet-files').addEventListener('click',checkMagnetFiles);
 $('confirm-dialog').addEventListener('close',()=>{clearTimeout(magnetProbeTimer);magnetProbeTicket++;});
