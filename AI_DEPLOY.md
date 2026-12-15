@@ -108,13 +108,16 @@ chmod 700 "$DEPLOY_DIR/data" "$DEPLOY_DIR/secrets"
 chmod 600 "$DEPLOY_DIR/data/config.json" "$DEPLOY_DIR/pansou.env"
 ```
 
-### 3.3 校验与构建启动
+### 3.3 校验与启动（优先 GHCR 预构建镜像，也支持本地构建）
 
 ```bash
 cd "$DEPLOY_DIR"
 # 若为二次更新部署，务必先检查是否存在无 task_id 的活跃转存任务
-docker compose up -d --build
+# 优先拉取多架构预构建镜像 (amd64 / arm64)，若网络无法拉取 GHCR 再回退本地 --build
+docker compose pull && docker compose up -d || docker compose up -d --build
 ```
+
+> **提示**：若用户希望通过浏览器自行完成初始配置，也可以直接不创建 `data/config.json` 启动容器 —— `movie-web` 会自动进入 `SETUP_MODE` 网页初始化向导（完成保存后向导自动锁定）。容器入口 `entrypoint.sh` 通过 `su-exec` 自动以非 root（`PUID`/`PGID`，默认 `1000:1000`）运行，确保挂载目录权限一致。
 
 ---
 

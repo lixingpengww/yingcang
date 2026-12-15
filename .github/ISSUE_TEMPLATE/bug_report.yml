@@ -1,0 +1,38 @@
+name: Bug 反馈
+description: 反馈映仓在使用或部署过程中遇到的问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请务必**脱敏**任何 Cookie、密码、公网 IP 或私有订阅链接。
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 运行平台 / 架构
+      options:
+        - ARM64 路由器 / 盒子（如 OpenWrt / Armbian）
+        - x86_64 Linux / 软路由 / 群晖 / 飞牛 NAS
+        - Docker Desktop (Windows / macOS)
+        - 其他
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 镜像标签或 Commit Hash
+      placeholder: 例如 ghcr.io/lixingpengww/yingcang:latest 或 git rev-parse --short HEAD
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: 请描述你做了什么操作、预期结果是什么、实际发生了什么。
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志（请先去除隐私信息）
+      placeholder: docker logs --tail 50 movie-web
+      render: shell

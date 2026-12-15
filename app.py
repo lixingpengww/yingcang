@@ -17,10 +17,10 @@ from urllib.parse import quote, urlparse
 
 import qrcode
 import qrcode.image.svg
-from flask import Flask, jsonify, render_template, request, send_file, session
-from werkzeug.security import check_password_hash
+from flask import Flask, jsonify, redirect, render_template, request, send_file, session
+from werkzeug.security import check_password_hash, generate_password_hash
 
-from services import HTTP, OpenList, Quark, Searcher, ServiceError, detect_media_type, nas_root_for, safe_folder, parse_share, validate_filename, VIDEO_EXTENSIONS
+from services import HTTP, OpenList, Quark, Searcher, ServiceError, detect_media_type, nas_root_for, normalize, safe_folder, parse_share, validate_filename, VIDEO_EXTENSIONS
 from baidu import Baidu, BaiduQRAuth, BaiduWorkflow, parse_baidu_share
 from p115 import P115, P115QRAuth, parse_115_cookie_input, parse_115_share
 from indexers import (
@@ -32,6 +32,16 @@ from indexers import (
     quality_score,
 )
 from media import MediaCatalog, PROVIDERS, magnet_info, resource
+from notifier import Notifier
+from organizer import (
+    build_strm_url,
+    fetch_subtitle_bytes,
+    parse_episode_info,
+    search_subtitles,
+    standardize_media_filename,
+    strm_filename_for,
+    upload_text_to_openlist,
+)
 from torrents import QBittorrent, TorrentWorkflow
 from scheduling import BAIDU_ACTIVE, BT_ACTIVE, next_download, next_export, next_start, queue_details
 from studio import StudioStore, StudioEngine, register_studio
@@ -41,8 +51,30 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("movie-web")
 DATA = Path(os.environ.get("MOVIE_DATA", "/app/data"))
 CONFIG_PATH = Path(os.environ.get("MOVIE_CONFIG", str(DATA / "config.json")))
-CONFIG = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 DATA.mkdir(parents=True, exist_ok=True)
+SETUP_MODE = not CONFIG_PATH.is_file()
+if SETUP_MODE:
+    CONFIG = {
+        "username": "admin",
+        "session_secret": secrets.token_urlsafe(32),
+        "password_hash": "",
+        "quark_cookie": str(DATA / "quark_cookie.txt"),
+        "openlist_url": "http://127.0.0.1:5244",
+        "openlist_token": "",
+        "nas_destination": "/NAS/影视/电影",
+        "nas_tv_destination": "/NAS/影视/电视剧",
+        "pansou_url": "",
+        "pansou_username": "movieweb",
+        "pansou_password": "",
+        "qbittorrent_url": "",
+        "qbittorrent_username": "admin",
+        "qbittorrent_password": "",
+        "torrent_cache": "/app/torrent-cache",
+        "torrent_host_cache": "/path/to/torrent-cache",
+        "torrent_openlist_root": "/local/movie-web/torrent-cache",
+    }
+else:
+    CONFIG = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 app = Flask(__name__)
 app.config.update(SECRET_KEY=CONFIG["session_secret"], MAX_CONTENT_LENGTH=3 * 1024 * 1024,
     SESSION_COOKIE_NAME="arthur_movie", SESSION_COOKIE_HTTPONLY=True,
@@ -56,7 +88,10 @@ baidu_qr = BaiduQRAuth(baidu)
 p115 = P115(CONFIG.get("p115_cookie", str(DATA / "p115_cookie.txt")))
 p115_qr = P115QRAuth(p115)
 indexers = IndexerStore(DATA / "indexers.json")
+notifier = Notifier(DATA / "notifications.json")
 openlist = OpenList(CONFIG["openlist_url"], CONFIG["openlist_token"])
+detail_cache = {}
+library_names_cache = {"at": 0.0, "items": []}
 quark_synced_mtime = 0.0
 p115_synced_mtime = 0.0
 searcher = Searcher(CONFIG, quark, baidu=baidu, p115=p115)
@@ -93,9 +128,27 @@ def persist():
 
 
 def update_job(job, **values):
+    prev_status = job.get("status")
     with lock:
         job.update(values)
         persist()
+    new_status = job.get("status")
+    if new_status != prev_status:
+        if new_status == "complete":
+            _notify_job_done(job)
+        elif new_status == "failed":
+            notifier.notify("fail", "映仓 · 任务未完成", f"《{job.get('title','')}》{job.get('error') or '处理失败，请检查任务页'}", dedup_key="fail:" + str(job.get("batch_id") or job.get("id")))
+
+
+def _notify_job_done(job):
+    bid = job.get("batch_id")
+    if bid:
+        with lock:
+            group = [j for j in jobs if j.get("batch_id") == bid]
+        if group and all(j.get("status") == "complete" for j in group):
+            notifier.notify("complete", "映仓 · 整季入库完成", f"《{job.get('batch_title') or job.get('title','')}》共 {len(group)} 集已全部保存到 NAS", dedup_key="done:" + bid)
+    else:
+        notifier.notify("complete", "映仓 · 影片入库完成", f"《{job.get('title','')}》已核对保存到 NAS", dedup_key="done:" + str(job.get("id")))
 
 
 torrents = TorrentWorkflow(CONFIG, qbit, openlist, update_job)
@@ -151,7 +204,92 @@ def unexpected(error):
 
 @app.get("/")
 def index():
+    if SETUP_MODE:
+        return render_template("setup.html")
     return render_template("index.html")
+
+
+@app.post("/api/setup/test-openlist")
+def setup_test_openlist():
+    if not SETUP_MODE:
+        return jsonify(error="服务已完成初始化"), 403
+    body = request.get_json(silent=True) or {}
+    ol_url = str(body.get("openlist_url") or "").strip().rstrip("/")
+    ol_token = str(body.get("openlist_token") or "").strip()
+    nas_dest = str(body.get("nas_destination") or "").strip()
+    p = urlparse(ol_url)
+    if p.scheme not in {"http", "https"} or not p.hostname or not ol_token:
+        raise ServiceError("请填写有效的 OpenList 地址与管理员 Token")
+    client = OpenList(ol_url, ol_token)
+    storages = client.request("/api/admin/storage/list")
+    count = len((storages or {}).get("content") or [])
+    if nas_dest:
+        client.files(nas_dest)
+        return jsonify(ok=True, message=f"OpenList 连接成功（{count} 个存储），目标 NAS 目录可读")
+    return jsonify(ok=True, message=f"OpenList 连接成功（{count} 个存储）")
+
+
+@app.post("/api/setup/complete")
+def setup_complete():
+    global SETUP_MODE, openlist, searcher, qbit, torrents, baidu_flow, quark
+    if not SETUP_MODE:
+        return jsonify(error="服务已完成初始化，如需修改请直接编辑 data/config.json"), 403
+    body = request.get_json(silent=True) or {}
+    username = str(body.get("username") or "admin").strip()
+    password = str(body.get("password") or "")
+    if not 1 <= len(username) <= 40 or any(ord(c) < 32 for c in username):
+        raise ServiceError("用户名格式无效")
+    if not 8 <= len(password) <= 128:
+        raise ServiceError("登录密码长度需在 8~128 位之间")
+    ol_url = str(body.get("openlist_url") or "").strip().rstrip("/")
+    ol_token = str(body.get("openlist_token") or "").strip()
+    p = urlparse(ol_url)
+    if p.scheme not in {"http", "https"} or not p.hostname or not ol_token:
+        raise ServiceError("请填写有效的 OpenList 地址与 Token")
+    nas_movie = str(body.get("nas_destination") or "/NAS/影视/电影").strip().rstrip("/") or "/NAS/影视/电影"
+    nas_tv = str(body.get("nas_tv_destination") or "/NAS/影视/电视剧").strip().rstrip("/") or "/NAS/影视/电视剧"
+    new_cfg = {
+        "username": username,
+        "session_secret": secrets.token_urlsafe(32),
+        "password_hash": generate_password_hash(password, method="pbkdf2:sha256:600000"),
+        "quark_cookie": "/app/secrets/quark_cookie.txt" if Path("/app/secrets").exists() else str(DATA / "quark_cookie.txt"),
+        "openlist_url": ol_url,
+        "openlist_token": ol_token,
+        "nas_destination": nas_movie,
+        "nas_tv_destination": nas_tv,
+        "pansou_url": str(body.get("pansou_url") or "").strip().rstrip("/"),
+        "pansou_username": str(body.get("pansou_username") or "movieweb").strip(),
+        "pansou_password": str(body.get("pansou_password") or ""),
+        "xiaoya_shares": "/app/sources/quarkshare_list.txt",
+        "xiaoya_index": "/app/sources/index.zip",
+        "max_file_bytes": 161061273600,
+        "qbittorrent_url": str(body.get("qbittorrent_url") or "").strip().rstrip("/"),
+        "qbittorrent_username": str(body.get("qbittorrent_username") or "admin").strip(),
+        "qbittorrent_password": str(body.get("qbittorrent_password") or ""),
+        "torrent_cache": "/app/torrent-cache",
+        "torrent_host_cache": "/path/to/torrent-cache",
+        "torrent_openlist_root": "/local/movie-web/torrent-cache",
+        "torrent_max_bytes": 96636764160,
+        "metadata_timeout_seconds": 600,
+        "download_stall_seconds": 900,
+    }
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(new_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, CONFIG_PATH)
+    with lock:
+        CONFIG.clear()
+        CONFIG.update(new_cfg)
+        app.config["SECRET_KEY"] = CONFIG["session_secret"]
+        quark = Quark(CONFIG["quark_cookie"])
+        openlist = OpenList(CONFIG["openlist_url"], CONFIG["openlist_token"])
+        searcher = Searcher(CONFIG, quark, baidu=baidu, p115=p115)
+        qbit = QBittorrent(CONFIG)
+        torrents = TorrentWorkflow(CONFIG, qbit, openlist, update_job)
+        baidu_flow = BaiduWorkflow(CONFIG, baidu, openlist, update_job)
+        SETUP_MODE = False
+    return jsonify(ok=True)
 
 
 @app.get("/health")
@@ -241,6 +379,9 @@ def bootstrap():
         providers=[{'id':k, 'name':v[0], 'automatic':k in {'quark','baidu','115','magnet'}} for k,v in PROVIDERS.items()],
         douban_uid=studio_store.douban().get('uid', ''),
         pansou=searcher.pansou_health(),
+        notifications=notifier.public_config(),
+        auto_rename=bool(studio_store.settings().get('auto_rename', False)),
+        restore_disguised=bool(studio_store.settings().get('restore_disguised', True)),
         magnet_enabled=bool(CONFIG.get('qbittorrent_url')))
 
 
@@ -299,13 +440,15 @@ def library_files():
     videos = []
     for item in contents[:100]:
         name = item.get('name', '')
-        if item.get('is_dir') or Path(name).suffix.lower() not in VIDEO_EXTENSIONS:
+        ext = Path(name).suffix.lower()
+        if item.get('is_dir') or (ext not in VIDEO_EXTENSIONS and ext != '.strm'):
             continue
         full = path.rstrip('/') + '/' + name
         videos.append({
             'name': name,
             'size': item.get('size', 0),
             'path': full,
+            'is_strm': ext == '.strm',
             'tags': parse_release_tags(name),
             'stream_path': '/d' + '/'.join(quote(seg) for seg in full.split('/')),
         })
@@ -1344,7 +1487,24 @@ def watch_jobs():
                     if not target or target["is_dir"] or target["size"] != job["size"]:
                         outcome = dict(status="failed", error="任务已结束，但文件大小尚未核对成功，请检查 NAS")
                     else:
-                        outcome = dict(status="complete", progress=100, speed=0, eta=0, finished_at=now)
+                        final_name = job["filename"]
+                        st_cfg = studio_store.settings()
+                        if st_cfg.get("auto_rename"):
+                            try:
+                                std_name, _ = standardize_media_filename(
+                                    job.get("title", ""), job.get("year", ""), final_name,
+                                    media_type=job.get("media_type", "movie"),
+                                    restore_disguised=bool(st_cfg.get("restore_disguised", True)),
+                                )
+                                if std_name and std_name != final_name:
+                                    openlist.request("/api/fs/rename", {
+                                        "path": job["destination"].rstrip("/") + "/" + final_name,
+                                        "name": std_name,
+                                    })
+                                    final_name = std_name
+                            except Exception:
+                                pass
+                        outcome = dict(status="complete", filename=final_name, progress=100, speed=0, eta=0, finished_at=now)
                 elif task.get("error") or task["state"] not in {0, 1}:
                     done = openlist.done()
                     if any(x["id"] == job["task_id"] for x in done):
@@ -1363,10 +1523,17 @@ def watch_jobs():
                 with lock:
                     if job["status"] != "downloading":
                         continue
+                    prev_st = job["status"]
                     job.update(progress=progress, speed=speed,
                         eta=(100 - progress) * job["size"] / 100 / speed if speed else None)
                     job.update(outcome)
                     persist()
+                    new_st = job["status"]
+                if new_st != prev_st:
+                    if new_st == "complete":
+                        _notify_job_done(job)
+                    elif new_st == "failed":
+                        notifier.notify("fail", "映仓 · 下载失败", f"《{job.get('title','')}》{job.get('error') or '下载失败'}", dedup_key="fail:" + str(job.get("batch_id") or job.get("id")))
             except Exception as exc:
                 log.info("task update deferred: %s", type(exc).__name__)
         for job in bt_active:
@@ -1578,6 +1745,301 @@ def p115_save_cookie():
         tmp_path.unlink(missing_ok=True)
     p115.save_cookie(normalized)
     return jsonify(ok=True)
+
+
+def _cached_library_entries():
+    now = time.time()
+    if now - library_names_cache["at"] < 60 and library_names_cache["items"]:
+        return library_names_cache["items"]
+    entries = []
+    movie_root = nas_root_for(CONFIG, "movie")
+    tv_root = nas_root_for(CONFIG, "tv")
+    roots = [("movie", movie_root)]
+    if tv_root != movie_root:
+        roots.append(("tv", tv_root))
+    for mtype, rpath in roots:
+        try:
+            for item in openlist.files(rpath)[:200]:
+                entries.append({
+                    "name": item.get("name", ""),
+                    "norm": normalize(item.get("name", "")),
+                    "path": rpath + "/" + item.get("name", ""),
+                    "media_type": mtype,
+                })
+        except Exception:
+            continue
+    library_names_cache["at"] = now
+    library_names_cache["items"] = entries
+    return entries
+
+
+@app.get("/api/media/detail")
+@authenticated
+def media_detail():
+    title = str(request.args.get("title") or "").strip()[:100]
+    subject_id = str(request.args.get("id") or "").strip()
+    kind = request.args.get("kind", "movie")
+    if kind not in {"movie", "tv"}:
+        kind = "movie"
+    if not title:
+        raise ServiceError("缺少影片标题")
+    norm_t = normalize(title)
+    lib_match = next((x for x in _cached_library_entries() if norm_t and (norm_t in x["norm"] or x["norm"] in norm_t)), None)
+    info = {
+        "id": subject_id,
+        "title": title,
+        "kind": kind,
+        "year": "",
+        "rating": "",
+        "genres": [],
+        "casts": [],
+        "summary": "",
+        "episodes_count": None,
+        "poster": "",
+        "in_library": bool(lib_match),
+        "library_path": lib_match["path"] if lib_match else "",
+    }
+    cache_key = f"{kind}:{subject_id or norm_t}"
+    cached = detail_cache.get(cache_key)
+    if cached and time.time() - cached["at"] < 86400:
+        return jsonify({**cached["data"], "in_library": info["in_library"], "library_path": info["library_path"]})
+    if re.fullmatch(r"\d{5,12}", subject_id):
+        try:
+            http = HTTP()
+            resp = http.json(
+                "GET",
+                f"https://m.douban.com/rexxar/api/v2/{kind}/{subject_id}",
+                headers={"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", "Referer": "https://m.douban.com/"},
+            )
+            if isinstance(resp, dict) and resp.get("title"):
+                info["year"] = str(resp.get("year") or "")
+                rating = resp.get("rating") or {}
+                if rating.get("value"):
+                    info["rating"] = f"{float(rating['value']):.1f}"
+                info["genres"] = [str(g) for g in (resp.get("genres") or [])[:5]]
+                info["casts"] = [str(a.get("name", "")) for a in (resp.get("actors") or [])[:6] if isinstance(a, dict) and a.get("name")]
+                info["summary"] = str(resp.get("intro") or "").strip()[:500]
+                if resp.get("episodes_count"):
+                    info["episodes_count"] = int(resp["episodes_count"])
+                pic = resp.get("pic") or {}
+                info["poster"] = str(pic.get("normal") or pic.get("large") or "")
+        except Exception:
+            pass
+    if len(detail_cache) > 200:
+        detail_cache.clear()
+    detail_cache[cache_key] = {"at": time.time(), "data": dict(info)}
+    return jsonify(info)
+
+
+@app.get("/api/notifications")
+@authenticated
+def get_notifications():
+    return jsonify(notifications=notifier.public_config())
+
+
+@app.post("/api/notifications")
+@authenticated
+def save_notifications():
+    return jsonify(notifications=notifier.update(request.get_json(silent=True) or {}))
+
+
+@app.post("/api/notifications/test")
+@authenticated
+def test_notifications():
+    return jsonify(notifier.send_test())
+
+
+@app.post("/api/strm/create")
+@authenticated
+def create_strm():
+    body = request.get_json(silent=True) or {}
+    cids = body.get("candidate_ids")
+    folder_name = str(body.get("folder_name") or "").strip()
+    media_type = str(body.get("media_type") or "").strip()
+    public_ol = str(body.get("openlist_base") or "").strip().rstrip("/") or CONFIG["openlist_url"].rstrip("/")
+    if media_type not in {"", "movie", "tv"}:
+        raise ServiceError("影片分类无效")
+    if not isinstance(cids, list) or not 1 <= len(cids) <= 150 or not all(isinstance(x, str) and x for x in cids):
+        raise ServiceError("请选择 1 到 150 个已核验网盘视频生成 STRM")
+    selected = []
+    with lock:
+        for cid in dict.fromkeys(cids):
+            c = candidates.get(cid)
+            if not c or time.time() - c.get("added_at", 0) > 7200:
+                raise ServiceError("部分搜索结果已过期，请重新搜索")
+            if c.get("kind") not in {"share", "personal"}:
+                raise ServiceError("STRM 秒播仅支持已核验的夸克 / 115 / 百度网盘视频")
+            selected.append(dict(c))
+    is_batch = len(selected) >= 2
+    mtype = detect_media_type(selected[0], folder_name=folder_name, explicit=media_type, is_batch=is_batch)
+    nas_root = nas_root_for(CONFIG, mtype)
+    openlist.ensure_nas_ready(nas_root)
+    base_label = safe_folder(folder_name) if folder_name else _nas_folder_label({}, selected[0])
+    dest_dir = openlist.ensure_folder(nas_root, base_label)
+    st_cfg = studio_store.settings()
+    use_rename = bool(st_cfg.get("auto_rename"))
+    restore_ext = bool(st_cfg.get("restore_disguised", True))
+
+    created = []
+    for cand in selected:
+        provider = cand.get("provider", "quark")
+        if provider == "115":
+            if cand.get("kind") == "share":
+                _, parent, filename = p115.save_selected(cand)
+            else:
+                parent, filename = cand["parent_fid"], cand["filename"]
+            mount = openlist.ensure_115(parent, p115.cookie())
+            remote_path = mount.rstrip("/") + "/" + filename
+        elif provider == "baidu":
+            rt = baidu.refresh_token()
+            if not rt:
+                raise ServiceError("百度网盘生成 STRM 需先在连接设置中配置 OpenList 官方刷新令牌")
+            if cand.get("kind") == "share":
+                _, parent, filename = baidu.save_selected(cand)
+            else:
+                parent, filename = cand["parent_fid"], cand["filename"]
+            mount = openlist.ensure_baidu(parent, rt)
+            remote_path = mount.rstrip("/") + "/" + filename
+        else:
+            if cand.get("kind") == "share":
+                _, parent, filename = quark.save_selected(cand)
+            else:
+                parent, filename = cand["parent_fid"], cand["filename"]
+            mount = openlist.ensure_quark(parent, quark.cookie())
+            remote_path = mount.rstrip("/") + "/" + filename
+
+        target_dir = dest_dir
+        out_video_name = filename
+        if use_rename:
+            out_video_name, sub = standardize_media_filename(
+                cand.get("title", ""), cand.get("year", ""), filename,
+                media_type=mtype, folder_hint=cand.get("group_label", ""), restore_disguised=restore_ext,
+            )
+            if sub:
+                target_dir = openlist.ensure_folder(dest_dir, sub)
+        strm_name = strm_filename_for(out_video_name)
+        strm_url = build_strm_url(public_ol, remote_path)
+        saved_path = upload_text_to_openlist(openlist, target_dir, strm_name, (strm_url + "\n").encode("utf-8"))
+        created.append({"filename": strm_name, "path": saved_path})
+    return jsonify(ok=True, created=len(created), destination=dest_dir, files=created)
+
+
+@app.get("/api/stream/302")
+@authenticated
+def stream_302():
+    path = str(request.args.get("path") or "").strip()
+    roots = [nas_root_for(CONFIG, "movie"), nas_root_for(CONFIG, "tv"), "/影视下载源"]
+    if not path or not any(path == r or path.startswith(r + "/") for r in roots) or ".." in path.split("/") or "\\" in path:
+        raise ServiceError("直链路径无效")
+    info = openlist.request("/api/fs/get", {"path": path, "password": ""})
+    raw_url = str((info or {}).get("raw_url") or "").strip()
+    parsed = urlparse(raw_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ServiceError("暂无法获取有效播放直链")
+    return redirect(raw_url, code=302)
+
+
+@app.post("/api/subtitles/search")
+@authenticated
+def api_subtitles_search():
+    body = request.get_json(silent=True) or {}
+    filename = str(body.get("filename") or "").strip()
+    title = str(body.get("title") or "").strip()
+    year = str(body.get("year") or "").strip()
+    items = search_subtitles(filename=filename, title=title, year=year)
+    return jsonify(items=items)
+
+
+@app.post("/api/subtitles/save")
+@authenticated
+def api_subtitles_save():
+    body = request.get_json(silent=True) or {}
+    video_path = str(body.get("video_path") or "").strip()
+    sub_url = str(body.get("url") or "").strip()
+    ext = "." + str(body.get("ext") or "srt").lstrip(".").lower()
+    if ext not in {".srt", ".ass", ".ssa", ".vtt"}:
+        raise ServiceError("不支持的字幕格式")
+    roots = [nas_root_for(CONFIG, "movie"), nas_root_for(CONFIG, "tv")]
+    if not video_path or not any(video_path.startswith(r + "/") for r in roots) or ".." in video_path.split("/") or "\\" in video_path:
+        raise ServiceError("目标视频路径无效")
+    parent_dir = video_path.rsplit("/", 1)[0]
+    video_name = video_path.rsplit("/", 1)[1]
+    sub_filename = validate_filename(Path(video_name).stem + ".zh" + ext)
+    data = fetch_subtitle_bytes(sub_url)
+    saved_path = upload_text_to_openlist(openlist, parent_dir, sub_filename, data)
+    return jsonify(ok=True, filename=sub_filename, path=saved_path)
+
+
+@app.post("/api/studio/items/<item_id>/follow")
+@authenticated
+def studio_bind_follow(item_id):
+    body = request.get_json(silent=True) or {}
+    share_url = str(body.get("share_url") or "").strip()
+    share_code = str(body.get("share_code") or "").strip()
+    auto_follow = bool(body.get("auto_follow", False))
+    provider = ""
+    if share_url:
+        provider = detect_share_provider(share_url, str(body.get("provider") or ""))
+        if provider == "baidu":
+            _, code, canonical = parse_baidu_share(share_url, share_code)
+            share_url, share_code = canonical, code
+        elif provider == "115":
+            _, code, canonical = parse_115_share(share_url, share_code)
+            share_url, share_code = canonical, code
+        else:
+            sid, code = parse_share(share_url, share_code)
+            share_url, share_code = f"https://pan.quark.cn/s/{sid}", code
+    item = studio_store.bind_follow(item_id, share_url=share_url, share_provider=provider, share_code=share_code, auto_follow=auto_follow)
+    return jsonify(item=item, ok=True)
+
+
+@app.post("/api/studio/items/<item_id>/follow-check")
+@authenticated
+def studio_follow_check(item_id):
+    item = studio_store.get(item_id)
+    if not item.get("share_url"):
+        raise ServiceError("该剧集尚未绑定连载追更分享链接")
+    provider = item.get("share_provider") or detect_share_provider(item["share_url"])
+    meta = {"title": item["title"], "query": item["title"], "year": item.get("year", ""), "poster": item.get("poster", ""), "aliases": [item["title"]], "media_type": item.get("media_type", "tv")}
+    if provider == "baidu":
+        surl, code, canonical = parse_baidu_share(item["share_url"], item.get("share_code", ""))
+        link = {"share_id": surl, "password": code, "root_fid": "/", "source": "连载追更", "label": item["title"], "segments": [], "provider": "baidu"}
+    elif provider == "115":
+        scode, code, canonical = parse_115_share(item["share_url"], item.get("share_code", ""))
+        link = {"share_id": scode, "password": code, "root_fid": "0", "source": "连载追更", "label": item["title"], "segments": [], "provider": "115"}
+    else:
+        sid, code = parse_share(item["share_url"], item.get("share_code", ""))
+        link = {"share_id": sid, "password": code, "root_fid": "0", "source": "连载追更", "label": item["title"], "segments": [], "provider": "quark"}
+    files = [f for f in searcher.resolve_share(link, meta) if (f.get("size") or 0) >= 50 * 1024 * 1024]
+    known = set(item.get("synced_fids") or [])
+    new_files = [f for f in files if f.get("fid") and f["fid"] not in known]
+    with lock:
+        for f in new_files:
+            candidates[f["id"]] = {**f, "added_at": time.time()}
+    enqueued = 0
+    if new_files and item.get("auto_follow"):
+        folder = safe_folder(item["title"] + (f"（{item['year']}）" if item.get("year") else ""))
+        batch_id = secrets.token_urlsafe(9) if len(new_files) >= 2 else ""
+        with lock:
+            for idx, f in enumerate(new_files, 1):
+                bmeta = {"batch_id": batch_id, "batch_title": folder, "batch_index": idx, "batch_total": len(new_files)} if batch_id else None
+                _, reused = _enqueue_candidate_locked(f["id"], watch_id=item_id, folder_name=folder, allow_magnet=False, media_type="tv", batch=bmeta)
+                if not reused:
+                    enqueued += 1
+            if enqueued:
+                persist()
+        known.update(f["fid"] for f in new_files if f.get("fid"))
+        studio_store.update(item_id, synced_fids=list(known), last_checked=time.time())
+        studio_store.event(item_id, item["title"], "follow", f"连载追更发现 {len(new_files)} 集新更新，已自动入队 {enqueued} 集")
+        notifier.notify("complete", "映仓 · 连载剧发现新集", f"《{item['title']}》发现 {len(new_files)} 集更新，已自动加入队列", dedup_key="follow:" + item_id)
+    else:
+        studio_store.update(item_id, last_checked=time.time())
+        if new_files:
+            studio_store.event(item_id, item["title"], "follow", f"连载追更发现 {len(new_files)} 集未同步更新，等待确认下载")
+            notifier.notify("complete", "映仓 · 连载剧发现新集", f"《{item['title']}》共有 {len(new_files)} 集新更新等你挑选", dedup_key="follow:" + item_id)
+        else:
+            studio_store.event(item_id, item["title"], "follow", f"连载追更检查完成，当前共 {len(files)} 集，暂无新增")
+    return jsonify(ok=True, total=len(files), new_count=len(new_files), enqueued=enqueued, new_files=[public_candidate(f) for f in new_files[:40]])
 
 
 QUARK_CONFIG_URL = "https://drive-pc.quark.cn/1/clouddrive/config"

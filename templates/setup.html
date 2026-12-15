@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101214">
+<title>映仓 · 首次启动配置向导</title>
+<link rel="icon" href="/static/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/style.css?v=16">
+<script src="/static/setup.js?v=16" defer></script>
+</head>
+<body>
+<div class="login-view">
+  <div class="login-art">
+    <div class="login-orbit"></div>
+    <span class="wordmark">映仓<span class="brand-dot"></span></span>
+    <h1>几步完成初始化，<br>开启私人影院。</h1>
+    <p>无需手改 JSON · 自动生成安全密码哈希 · 即刻连通 OpenList 与 NAS</p>
+    <span class="login-caption">FIRST-BOOT SETUP WIZARD</span>
+  </div>
+  <form id="setup-form" class="login-form" style="max-width:440px">
+    <span class="eyebrow">SETUP WIZARD</span>
+    <h2>初始化映仓服务端</h2>
+    <p class="muted">填写基本连接信息，配置将以 600 权限保存在 <code>data/config.json</code>。</p>
+
+    <label for="s-user">管理员账号</label>
+    <input id="s-user" value="admin" maxlength="40" required>
+
+    <label for="s-pass">管理员登录密码（至少 8 位）</label>
+    <input id="s-pass" type="password" minlength="8" maxlength="128" placeholder="设置强密码" required>
+
+    <label for="s-openlist-url">OpenList 地址</label>
+    <input id="s-openlist-url" value="http://127.0.0.1:5244" required>
+
+    <label for="s-openlist-token">OpenList 管理员 Token</label>
+    <input id="s-openlist-token" type="password" placeholder="OpenList 后台 → 设置 → 其他 → 令牌" required>
+
+    <div class="watch-form-grid">
+      <div>
+        <label for="s-nas-movie">NAS 电影目录</label>
+        <input id="s-nas-movie" value="/NAS/影视/电影" required>
+      </div>
+      <div>
+        <label for="s-nas-tv">NAS 电视剧目录</label>
+        <input id="s-nas-tv" value="/NAS/影视/电视剧" required>
+      </div>
+    </div>
+
+    <div class="job-actions" style="margin-top:14px">
+      <button id="s-test-ol" type="button" class="button secondary small-button">测试 OpenList 与目录连通</button>
+      <span id="s-test-msg" class="muted small" role="status"></span>
+    </div>
+
+    <details class="notices" style="margin-top:16px">
+      <summary>可选配置：PanSou 聚合搜索与 qBittorrent</summary>
+      <label for="s-pansou-url">PanSou 地址（留空跳过）</label>
+      <input id="s-pansou-url" value="http://127.0.0.1:8888">
+      <div class="watch-form-grid">
+        <div>
+          <label for="s-pansou-user">PanSou 用户名</label>
+          <input id="s-pansou-user" value="movieweb">
+        </div>
+        <div>
+          <label for="s-pansou-pass">PanSou 密码</label>
+          <input id="s-pansou-pass" type="password" placeholder="与 pansou.env 一致">
+        </div>
+      </div>
+      <label for="s-qbit-url">qBittorrent 地址（留空跳过）</label>
+      <input id="s-qbit-url" placeholder="http://127.0.0.1:8080">
+      <div class="watch-form-grid">
+        <div>
+          <label for="s-qbit-user">qBittorrent 账号</label>
+          <input id="s-qbit-user" value="admin">
+        </div>
+        <div>
+          <label for="s-qbit-pass">qBittorrent 密码</label>
+          <input id="s-qbit-pass" type="password">
+        </div>
+      </div>
+    </details>
+
+    <p id="s-error" class="error" role="alert"></p>
+    <button id="s-submit" class="button primary full" type="submit">保存配置并启动映仓</button>
+  </form>
+</div>
+</body>
+</html>

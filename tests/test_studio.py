@@ -29,7 +29,7 @@ class StudioStoreTests(StudioFixture,unittest.TestCase):
         self.store.configure({'enabled':False,'interval_hours':24})
         reopened=StudioStore(self.path)
         self.assertEqual(reopened.get(item['id'])['quality'],'2160p')
-        self.assertEqual(reopened.settings(),{'enabled':False,'interval_hours':24})
+        self.assertEqual(reopened.settings(),{'enabled':False,'interval_hours':24,'auto_rename':False,'restore_disguised':True})
 
     def test_duplicate_adds_reuse_item_even_when_requests_overlap(self):
         with ThreadPoolExecutor(max_workers=4) as pool:

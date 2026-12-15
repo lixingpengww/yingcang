@@ -57,6 +57,10 @@ docker compose version
 
 ## 三、部署映仓与 PanSou
 
+> **最快方式（推荐新手）**：如果不想手写 `data/config.json` 和密码哈希，只需克隆仓库、`cp pansou.env.example pansou.env` 后直接运行 `docker compose pull && docker compose up -d`，浏览器打开 `http://<你的设备IP>:8091` 即可进入**网页初始化向导（Web Setup Wizard）**可视化填写并实时测试 OpenList 连通性。
+>
+> 如果你更偏好通过配置文件预先写好全部参数（如自动化部署或接管 qBittorrent），请按下方 5 步操作：
+
 ### 第 1 步：获取代码并准备目录
 
 ```bash
@@ -160,12 +164,18 @@ GOMAXPROCS=2
 - `xiaoya_shares` / `xiaoya_index`：可选项，没装小雅无需挂载，系统会自动跳过不报错。
 - `openlist_url` / `pansou_url` / `qbittorrent_url`：默认 `compose.yaml` 使用 `network_mode: host`，同机直接填 `http://127.0.0.1:<端口>`；如果服务在局域网其他机器上，填对应的局域网 IP（如 `http://192.168.1.10:5244`）。
 
-### 第 5 步：构建并启动
+### 第 5 步：拉取镜像并启动（支持 GHCR 预构建或本地构建）
 
 ```bash
-# 如需限制只监听局域网网卡 IP，可加前缀：BIND_ADDR=192.168.1.10:8091 docker compose up -d --build
-docker compose up -d --build
+# 方式 A：直接拉取 GitHub 自动构建的多架构镜像 (linux/amd64 & linux/arm64)
+docker compose pull
+docker compose up -d
+
+# 方式 B：如果你修改了源码或希望本地构建
+# docker compose up -d --build
 ```
+
+> 容器默认通过 `su-exec` 降权为非 root 用户（默认 `PUID=1000 / PGID=1000`）运行，并会自动修正 `./data`、`./secrets`、`./torrent-cache` 的权限，兼容既有 Linux / OpenWrt 宿主机挂载目录。
 
 检查服务是否启动成功：
 

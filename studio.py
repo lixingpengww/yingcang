@@ -19,11 +19,12 @@ from flask import Blueprint, jsonify, render_template, request
 from services import ServiceError, normalize
 from media import poster_url
 
-SETTINGS = {'enabled': True, 'interval_hours': 6}
+SETTINGS = {'enabled': True, 'interval_hours': 6, 'auto_rename': False, 'restore_disguised': True}
 DOUBAN_DEFAULTS = {'uid': '', 'auto_sync': True, 'last_sync': 0, 'last_count': 0, 'last_error': ''}
 DOUBAN_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148'
 EDIT_FIELDS = {'state','monitoring','manual_requested','next_check','last_checked','last_attempt',
-    'search_id','summary','job_id','last_job_state','updated_at','quality','not_before','poster','check_return_state'}
+    'search_id','summary','job_id','last_job_state','updated_at','quality','not_before','poster','check_return_state',
+    'share_url','share_provider','share_code','auto_follow','synced_fids'}
 
 
 def parse_douban_uid(raw):
@@ -132,8 +133,19 @@ class StudioStore:
                 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT,
                     item_id TEXT, title TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL, created_at REAL NOT NULL);
             ''')
-            if 'check_return_state' not in {r[1] for r in db.execute('PRAGMA table_info(watch_items)')}:
+            cols = {r[1] for r in db.execute('PRAGMA table_info(watch_items)')}
+            if 'check_return_state' not in cols:
                 db.execute('ALTER TABLE watch_items ADD COLUMN check_return_state TEXT')
+            if 'share_url' not in cols:
+                db.execute("ALTER TABLE watch_items ADD COLUMN share_url TEXT NOT NULL DEFAULT ''")
+            if 'share_provider' not in cols:
+                db.execute("ALTER TABLE watch_items ADD COLUMN share_provider TEXT NOT NULL DEFAULT ''")
+            if 'share_code' not in cols:
+                db.execute("ALTER TABLE watch_items ADD COLUMN share_code TEXT NOT NULL DEFAULT ''")
+            if 'auto_follow' not in cols:
+                db.execute('ALTER TABLE watch_items ADD COLUMN auto_follow INTEGER NOT NULL DEFAULT 0')
+            if 'synced_fids' not in cols:
+                db.execute("ALTER TABLE watch_items ADD COLUMN synced_fids TEXT NOT NULL DEFAULT '[]'")
             db.execute('INSERT OR IGNORE INTO settings VALUES (1,?)', (json.dumps(SETTINGS),))
         os.chmod(self.path, 0o600)
 
@@ -156,6 +168,11 @@ class StudioStore:
         value['summary'] = json.loads(value['summary'])
         value['monitoring'] = bool(value['monitoring'])
         value['manual_requested'] = bool(value['manual_requested'])
+        value['auto_follow'] = bool(value.get('auto_follow', 0))
+        try:
+            value['synced_fids'] = json.loads(value.get('synced_fids') or '[]')
+        except ValueError:
+            value['synced_fids'] = []
         value.pop('identity', None)
         return value
 
@@ -211,6 +228,10 @@ class StudioStore:
         values['updated_at'] = time.time()
         if isinstance(values.get('summary'), dict):
             values['summary'] = json.dumps(values['summary'], ensure_ascii=False)
+        if isinstance(values.get('synced_fids'), (list, tuple, set)):
+            values['synced_fids'] = json.dumps(list(values['synced_fids'])[-300:], ensure_ascii=False)
+        if 'auto_follow' in values:
+            values['auto_follow'] = 1 if values['auto_follow'] else 0
         with self.connect() as db:
             db.execute('UPDATE watch_items SET '+','.join(k+'=?' for k in values)+' WHERE id=?',
                 (*values.values(), item_id))
@@ -230,14 +251,34 @@ class StudioStore:
             return {**SETTINGS, **json.loads(db.execute('SELECT value FROM settings WHERE id=1').fetchone()[0])}
 
     def configure(self, values):
-        enabled = values.get('enabled')
-        interval = values.get('interval_hours')
-        if type(enabled) is not bool or type(interval) is not int or interval not in {1,6,12,24}:
-            raise ServiceError('请选择有效的巡检开关和间隔')
-        result = {'enabled':enabled, 'interval_hours':interval}
+        current = self.settings()
+        enabled = values.get('enabled', current['enabled'])
+        interval = values.get('interval_hours', current['interval_hours'])
+        auto_rename = values.get('auto_rename', current['auto_rename'])
+        restore_disguised = values.get('restore_disguised', current['restore_disguised'])
+        if (type(enabled) is not bool or type(interval) is not int or interval not in {1,6,12,24}
+                or type(auto_rename) is not bool or type(restore_disguised) is not bool):
+            raise ServiceError('请选择有效的巡检与整理设置')
+        result = {'enabled':enabled, 'interval_hours':interval, 'auto_rename':auto_rename, 'restore_disguised':restore_disguised}
         with self.connect() as db:
             db.execute('UPDATE settings SET value=? WHERE id=1', (json.dumps(result),))
         return result
+
+    def bind_follow(self, item_id, share_url='', share_provider='', share_code='', auto_follow=False):
+        item = self.get(item_id)
+        url = str(share_url or '').strip()
+        if not url:
+            self.update(item_id, share_url='', share_provider='', share_code='', auto_follow=False, synced_fids=[])
+            self.event(item_id, item['title'], 'follow', '已解除连载分享目录绑定')
+            return self.get(item_id)
+        if len(url) > 1500 or any(ord(c) < 32 for c in url):
+            raise ServiceError('分享链接格式无效')
+        if share_provider not in {'quark', '115', 'baidu'}:
+            raise ServiceError('连载追更仅支持夸克、115 或百度网盘分享')
+        self.update(item_id, share_url=url, share_provider=share_provider,
+            share_code=str(share_code or '').strip()[:12], auto_follow=bool(auto_follow))
+        self.event(item_id, item['title'], 'follow', '已绑定连载追更分享目录' + ('（新集自动入队）' if auto_follow else '（发现新集后提醒）'))
+        return self.get(item_id)
 
     def douban(self):
         with self.connect() as db:

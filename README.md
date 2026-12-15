@@ -6,8 +6,9 @@
 
 **为 1GB 内存软路由与轻量 NAS 打造的家庭影视搜索、追更与入库工作台**
 
+[![CI & Release](https://img.shields.io/github/actions/workflow/status/lixingpengww/yingcang/ci-release.yml?branch=main&style=flat-square&label=CI%20%26%20GHCR)](https://github.com/lixingpengww/yingcang/actions)
 [![Python](https://img.shields.io/badge/Python-3.13-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
-[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white)](./compose.yaml)
+[![Docker](https://img.shields.io/badge/Docker-GHCR%20Multi--Arch-2496ED?style=flat-square&logo=docker&logoColor=white)](./compose.yaml)
 [![Arch](https://img.shields.io/badge/Arch-ARM64%20%7C%20x86__64-2ea44f?style=flat-square)](#作者实测硬件配置与性能)
 [![Memory](https://img.shields.io/badge/RAM-~65MB-10b981?style=flat-square)](#作者实测硬件配置与性能)
 [![AI Ready](https://img.shields.io/badge/AI%20Deploy-AGENTS.md%20Ready-8b5cf6?style=flat-square)](#-让你的-ai-一键自动部署)
@@ -102,12 +103,14 @@ flowchart LR
 | 模块 | 能力说明 |
 |---|---|
 | **多源并发聚合** | 个人夸克 / 115 / 百度网盘、可选小雅目录、[PanSou](https://github.com/fish2018/pansou) 聚合、Torznab 索引器，内置 APIBay / TVmaze+EZTV / 蜜柑计划 RSS 轻量补查 |
-| **智能核验与排序** | 滑窗自动核验分享并跳过失效链接，兼容防和谐改后缀大文件；默认**按文件/整季总大小从大到小排序**（支持升序与来源优先切换） |
-| **连续选片不跳页** | 搜索后侧边栏动态常驻「搜片结果」入口，切页不丢状态；点击下载原地标记 `已入队 ✓` 不强制跳转 |
-| **电视剧整季合集** | 搜索页自动折叠同目录多集为整季合集卡（单次支持至 150 集）；任务页自动按剧集折叠；入库自动分存 `/电影` 与 `/电视剧` |
-| **想看片单 & 豆瓣** | 服务端 SQLite 持久化片单，支持绑定公开豆瓣 UID 每 6 小时自动同步「想看」并定时巡检候选（绝不擅自下载） |
-| **高稳转存与磁力** | OpenList SMB 自愈 + 直链预检 + 失败自动重试；支持批量磁力导入、`.torrent` 本地秒解清单、qBittorrent 校验转存与 **115 云端离线秒离** |
-| **原画直出播放** | 浏览已入库 NAS 片库目录，支持网页直出播放及一键拉起 PotPlayer / VLC / Infuse |
+| **影片详情与已入库提示** | 发现页点击海报先弹出豆瓣简介、评分、主演与**实时 NAS 已入库状态核验**，已入库可直接跳转播放 |
+| **方格选集 & 整季合集** | 电视剧同目录多集自动折叠为整季合集卡，抽屉默认采用 `01~40` 方格选集，支持**反选**、**`11-40` 区间快捷勾选**与文件名列表切换；点击下载留在当前页不跳走 |
+| **连载剧增量追更** | 想看片单支持为剧集绑定夸克 / 115 / 百度分享链接，自动过滤预告片与广告、增量识别新集，并可开启发现新集自动入队 |
+| **自动规范命名 & 防和谐还原** | 可选在入库后自动按 `剧名 S01E01.mkv` / `电影名 (年份).mkv` 规范命名，便于 Infuse / Kodi / Jellyfin 刮削，并自动还原 `.zip` / `.mkv1` 等防和谐后缀 |
+| **零盘占用 `.strm` 秒播** | 支持单集或整季一键生成 `.strm` 文件写入 NAS（不占用本地硬盘空间），配套 `/api/stream/302` 直链跳转接口 |
+| **中文字幕一键存 NAS** | 在片库播放弹窗中一键检索公开字幕库，点击「存到 NAS」自动保存为同名 `.zh.srt/.ass` 到视频同目录 |
+| **多渠道推送通知** | 内置 Bark、Home Assistant、Telegram Bot 与通用 Webhook，入库完成、下载失败或网盘登录过期自动推送，并支持底部悬浮下载状态条 |
+| **零门槛网页初始化** | 首次无配置启动自动进入 Web Setup Wizard，可视化测试 OpenList 连通性并生成安全加密配置；容器内置 `su-exec` 非 root 降权运行 |
 
 ---
 
@@ -131,34 +134,23 @@ flowchart LR
 
 ## 🚀 手动快速开始
 
-完整图文与排错手册请见 **[DEPLOY.md](./DEPLOY.md)**，核心只需 4 步：
+支持 **GHCR 多架构预构建镜像（`linux/amd64` & `linux/arm64`）** + **首次启动网页配置向导**，无需手写密码哈希，3 条命令即可跑起来（完整图文与排错请见 **[DEPLOY.md](./DEPLOY.md)**）：
 
 ```bash
-# 1. 克隆项目并初始化目录
+# 1. 克隆仓库并准备目录
 git clone https://github.com/lixingpengww/yingcang.git yingcang
 cd yingcang
 mkdir -p data secrets search-cache torrent-cache
-cp config.example.json data/config.json
 cp pansou.env.example pansou.env
-chmod 600 data/config.json pansou.env
 
-# 2. 生成随机密钥与 PBKDF2 密码哈希（将 YOUR_PASSWORD 换成你的登录密码）
-python3 -c '
-import secrets
-from werkzeug.security import generate_password_hash
-print("session_secret :", secrets.token_urlsafe(32))
-print("password_hash  :", generate_password_hash("YOUR_PASSWORD", method="pbkdf2:sha256:600000"))
-print("pansou_password:", secrets.token_urlsafe(16))
-print("pansou_jwt     :", secrets.token_urlsafe(32))
-'
-
-# 3. 编辑 data/config.json 与 pansou.env（填入 OpenList Token、NAS 路径与上方密钥）
-
-# 4. 构建并启动（如需仅监听内网 IP，可设 BIND_ADDR=192.168.1.10:8091）
-docker compose up -d --build
+# 2. 拉取预构建多架构镜像并启动（或加 --build 本地构建）
+docker compose pull
+docker compose up -d
 ```
 
-启动后访问 `http://<你的设备IP>:8091`，在 **「连接与设置」** 中扫码绑定夸克 / 115 / 百度网盘即可开始使用。
+启动后浏览器直接打开 `http://<你的设备IP>:8091`：
+1. 若 `data/config.json` 尚未创建，会自动进入 **首次初始化向导** —— 填写管理员密码、OpenList 地址与 Token、NAS 电影/电视剧目录，点「测试 OpenList 连通性」通过后一键保存生效；
+2. 登录后在 **「连接与设置」** 中扫码绑定夸克 / 115 / 百度网盘，按需开启自动规范命名与 Bark / Home Assistant / Telegram 消息推送。
 
 ---
 
@@ -177,12 +169,17 @@ docker compose up -d --build
 ├── indexers.py            # Prowlarr/Jackett Torznab 与 .torrent 本地解析
 ├── extra_sources.py       # 轻量公开电影/剧集/新番磁力补查
 ├── media.py               # 豆瓣发现、海报缓存代理与体积解析
-├── studio.py              # 想看片单、豆瓣 UID 同步与定时巡检
+├── studio.py              # 想看片单、豆瓣 UID 同步、连载追更与定时巡检
+├── organizer.py           # 刮削规范命名、防和谐后缀还原、STRM 生成与字幕检索
+├── notifier.py            # Bark / Home Assistant / Telegram / Webhook 消息推送
 ├── scheduling.py          # 下载与 NAS 转存队列调度器
-├── templates/ & static/   # 零构建响应式 Web 界面
+├── entrypoint.sh          # Docker 非 root 降权启动入口 (su-exec)
+├── templates/ & static/   # 零构建响应式 Web 界面 + 首次初始化向导
 ├── docs/screenshots/      # 界面预览截图
-├── tests/                 # 176 项自动化单元测试
+├── tests/                 # 自动化单元测试套件
+├── .github/workflows/     # GitHub Actions CI & GHCR 多架构镜像自动发布
 ├── Dockerfile & compose.yaml
+├── CHANGELOG.md
 ├── config.example.json
 └── pansou.env.example
 ```
@@ -200,11 +197,12 @@ python -m unittest discover -s tests -v
 
 - **[fish2018/pansou](https://github.com/fish2018/pansou)** & **[fish2018/pansou-web](https://github.com/fish2018/pansou-web)**：高性能多插件与 Telegram 频道网盘聚合搜索服务
 - **[OpenListTeam/OpenList](https://github.com/OpenListTeam/OpenList)**：网盘挂载与 NAS 文件直传的核心存储网关
-- **[jxxghp/MoviePilot](https://github.com/jxxghp/MoviePilot)**：影视发行标签识别、剧集整季合集交互与片库自动化思路参考
-- **[maoyinglong/fnos-strm-autopilot](https://github.com/maoyinglong/fnos-strm-autopilot)**：想看片单、定时巡检与确认选版本工作流参考
+- **[jxxghp/MoviePilot](https://github.com/jxxghp/MoviePilot)**：影视发行标签识别、刮削命名规范、剧集选集交互与多渠道通知思路参考
+- **[maoyinglong/fnos-strm-autopilot](https://github.com/maoyinglong/fnos-strm-autopilot)**：想看片单、定时巡检、`.strm` 秒播与确认选版本工作流参考
 - **[Prowlarr/Prowlarr](https://github.com/Prowlarr/Prowlarr)** & **[Jackett/Jackett](https://github.com/Jackett/Jackett)**：Torznab 索引器协议标准与做种数聚合参考
 - **[qbittorrent/qBittorrent](https://github.com/qbittorrent/qBittorrent)**：稳定可靠的 BT / 磁力下载引擎
-- **[jellyfin/jellyfin](https://github.com/jellyfin/jellyfin)**：家庭媒体库目录结构与原画直出播放体验参考
+- **[jellyfin/jellyfin](https://github.com/jellyfin/jellyfin)**：家庭媒体库目录结构、字幕命名与原画直出播放体验参考
+- **[Finb/Bark](https://github.com/Finb/Bark)**：轻量优雅的 iOS 实时消息推送协议参考
 - **[laoma528/awesome-zhuiju-free](https://github.com/laoma528/awesome-zhuiju-free)**：影视与网盘资源生态整理参考
 
 ## 🔒 安全与免责声明
