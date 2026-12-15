@@ -1,0 +1,45 @@
+# Local runtime secrets & private configuration
+config.json
+.router-config.json
+.deploy-secrets.json
+pansou.env
+.pansou.env
+.env
+.env.*
+!.env.example
+!pansou.env.example
+!config.example.json
+
+# Cookies, tokens, and persistent user data
+data/
+secrets/
+search-cache/
+torrent-cache/
+*.cookie
+*_cookie.txt
+*_token.txt
+*secrets*.json
+*.sqlite3
+*.sqlite3-*
+*.db
+jobs.json
+indexers.json
+
+# Local scratch, probe outputs, backups, and build tarballs
+.*.json
+.*.txt
+*.tar.gz
+*.zip
+*.bak
+*.bak.*
+backups/
+local/
+
+# Python & IDE caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
+Thumbs.db
