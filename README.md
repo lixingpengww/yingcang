@@ -194,6 +194,19 @@ pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
+## 🙏 致谢与参考项目
+
+本项目的实现与交互设计受益于以下优秀的开源项目与社区资料，在此一并致谢：
+
+- **[fish2018/pansou](https://github.com/fish2018/pansou)** & **[fish2018/pansou-web](https://github.com/fish2018/pansou-web)**：高性能多插件与 Telegram 频道网盘聚合搜索服务
+- **[OpenListTeam/OpenList](https://github.com/OpenListTeam/OpenList)**：网盘挂载与 NAS 文件直传的核心存储网关
+- **[jxxghp/MoviePilot](https://github.com/jxxghp/MoviePilot)**：影视发行标签识别、剧集整季合集交互与片库自动化思路参考
+- **[maoyinglong/fnos-strm-autopilot](https://github.com/maoyinglong/fnos-strm-autopilot)**：想看片单、定时巡检与确认选版本工作流参考
+- **[Prowlarr/Prowlarr](https://github.com/Prowlarr/Prowlarr)** & **[Jackett/Jackett](https://github.com/Jackett/Jackett)**：Torznab 索引器协议标准与做种数聚合参考
+- **[qbittorrent/qBittorrent](https://github.com/qbittorrent/qBittorrent)**：稳定可靠的 BT / 磁力下载引擎
+- **[jellyfin/jellyfin](https://github.com/jellyfin/jellyfin)**：家庭媒体库目录结构与原画直出播放体验参考
+- **[laoma528/awesome-zhuiju-free](https://github.com/laoma528/awesome-zhuiju-free)**：影视与网盘资源生态整理参考
+
 ## 🔒 安全与免责声明
 
 - 所有私有配置与运行数据（`data/config.json`、`pansou.env`、网盘 Cookie/Token、SQLite 数据库与缓存）均已在 [`.gitignore`](./.gitignore) 中严格忽略；
