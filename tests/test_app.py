@@ -155,7 +155,7 @@ class AuthenticationAndDownloadTests(unittest.TestCase):
             "nas_destination": "/NAS/影视/电影", "pansou_url": ""}
         (data / "config.json").write_text(json.dumps(config), encoding="utf-8")
         os.environ.update(MOVIE_DATA=str(data), MOVIE_CONFIG=str(data / "config.json"), MOVIE_DISABLE_WORKERS="1")
-        cls.module = importlib.import_module("app")
+        cls.module = importlib.reload(sys.modules["app"]) if "app" in sys.modules else importlib.import_module("app")
         cls.module.app.config["TESTING"] = True
 
     @classmethod
