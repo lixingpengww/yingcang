@@ -1,6 +1,6 @@
 services:
   pansou:
-    image: ghcr.io/fish2018/pansou:latest
+    image: ${IMAGE_PROXY:-ghcr.io}/fish2018/pansou:latest
     container_name: pansou-movie
     restart: unless-stopped
     network_mode: host
@@ -15,7 +15,7 @@ services:
         max-file: "2"
 
   movie-web:
-    image: ghcr.io/lixingpengww/yingcang:latest
+    image: ${IMAGE_PROXY:-ghcr.io}/lixingpengww/yingcang:latest
     build:
       context: .
     container_name: movie-web

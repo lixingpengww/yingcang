@@ -11,7 +11,7 @@ import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 import requests
 from media import magnet_info, resource
@@ -310,6 +310,7 @@ class IndexerStore:
                     "id": item["id"],
                     "name": item["name"],
                     "url": item["url"],
+                    "kind": item.get("kind", "torznab"),
                     "enabled": bool(item.get("enabled", True)),
                     "has_key": bool(item.get("apikey")),
                     "last_ok": st.get("last_ok"),
@@ -318,9 +319,12 @@ class IndexerStore:
                 })
             return out
 
-    def add(self, name, url, apikey=""):
+    def add(self, name, url, apikey="", kind="torznab"):
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 40:
             raise ServiceError("请填写 1~40 字的索引器名称")
+        clean_kind = str(kind or "torznab").strip().lower()
+        if clean_kind not in {"torznab", "rss"}:
+            raise ServiceError("索引器类型仅支持 torznab 或 rss")
         clean_url = _validate_indexer_url(url)
         if not isinstance(apikey, str) or len(apikey) > 200 or any(ord(c) < 32 for c in apikey):
             raise ServiceError("API Key 格式无效")
@@ -328,12 +332,13 @@ class IndexerStore:
             "id": secrets.token_urlsafe(8),
             "name": name.strip(),
             "url": clean_url,
+            "kind": clean_kind,
             "apikey": apikey.strip(),
             "enabled": True,
         }
         with self.lock:
             if len(self._items) >= 12:
-                raise ServiceError("最多配置 12 个 Torznab 索引器")
+                raise ServiceError("最多配置 12 个索引器 / 自定义 RSS 源")
             self._items.append(entry)
             self._save()
         return self.public_list()
@@ -364,18 +369,26 @@ class IndexerStore:
                 "cooldown_until": cooldown,
             }
 
-    def test_indexer(self, url, apikey=""):
+    def test_indexer(self, url, apikey="", kind="torznab"):
+        clean_kind = str(kind or "torznab").strip().lower()
         clean_url = _validate_indexer_url(url)
-        params = {"t": "caps"}
-        if apikey.strip():
-            params["apikey"] = apikey.strip()
         session = requests.Session()
         session.trust_env = False
         try:
-            resp = session.get(clean_url, params=params, timeout=(4, 10))
+            if clean_kind == "rss":
+                target = clean_url.replace("{query}", quote("test"))
+                resp = session.get(target, timeout=(4, 10))
+            else:
+                params = {"t": "caps"}
+                if apikey.strip():
+                    params["apikey"] = apikey.strip()
+                resp = session.get(clean_url, params=params, timeout=(4, 10))
             if resp.status_code != 200:
                 raise ServiceError(f"索引器返回 HTTP {resp.status_code}")
-            root = ET.fromstring(resp.text)
+            raw = resp.content[:512 * 1024]
+            if b"<!DOCTYPE" in raw or b"<!ENTITY" in raw:
+                raise ServiceError("XML 响应包含不允许的实体声明")
+            root = ET.fromstring(raw)
             if root.tag.lower().endswith("error"):
                 desc = root.attrib.get("description") or "索引器鉴权或参数失败"
                 raise ServiceError(desc[:160])
@@ -383,11 +396,73 @@ class IndexerStore:
         except ServiceError:
             raise
         except ET.ParseError:
-            raise ServiceError("索引器未返回有效的 Torznab XML（请检查 Torznab API 地址）") from None
+            raise ServiceError("索引器未返回有效的 XML / RSS（请检查接口地址）") from None
         except requests.RequestException:
             raise ServiceError("无法连接该索引器，请检查地址与网络连通性") from None
 
+    def _query_rss(self, item, meta):
+        query_text = (meta.get("query") or meta.get("title") or "").strip()
+        target = item["url"]
+        if "{query}" in target:
+            target = target.replace("{query}", quote(query_text))
+        session = requests.Session()
+        session.trust_env = False
+        try:
+            resp = session.get(target, timeout=(4, 10))
+            if resp.status_code != 200:
+                raise ServiceError(f"HTTP {resp.status_code}")
+            raw = resp.content[:512 * 1024]
+            if b"<!DOCTYPE" in raw or b"<!ENTITY" in raw:
+                raise ServiceError("RSS XML 格式受限")
+            root = ET.fromstring(raw)
+            results = []
+            for elem in root.findall(".//item")[:50]:
+                title = (elem.findtext("title") or "").strip()
+                enclosure = elem.find("enclosure")
+                enc_url = enclosure.attrib.get("url", "") if enclosure is not None else ""
+                link_url = (elem.findtext("link") or "").strip()
+                guid_url = (elem.findtext("guid") or "").strip()
+                desc = (elem.findtext("description") or "")
+                mag = ""
+                for candidate_url in (enc_url, link_url, guid_url):
+                    if candidate_url.startswith("magnet:"):
+                        mag = candidate_url
+                        break
+                if not mag:
+                    m = re.search(r"magnet:\?[^\s<>\"']+", desc)
+                    if m:
+                        mag = m.group(0)
+                if not mag:
+                    continue
+                try:
+                    boosted = boost_magnet(mag)
+                except ServiceError:
+                    continue
+                size_raw = enclosure.attrib.get("length", "") if enclosure is not None else ""
+                try:
+                    size_val = int(size_raw) if size_raw else None
+                except ValueError:
+                    size_val = None
+                cand = resource(
+                    {"url": boosted, "note": title or meta["title"], "source": item["name"]},
+                    "magnet",
+                    meta,
+                )
+                if cand:
+                    if size_val and size_val > 0:
+                        cand["size"] = size_val
+                    cand["tags"] = parse_release_tags(cand["filename"])
+                    cand["supplement"] = "自定义 RSS"
+                    results.append(cand)
+            self._record_ok(item["id"])
+            return results
+        except Exception as exc:
+            self._record_fail(item["id"], str(exc) if isinstance(exc, ServiceError) else type(exc).__name__)
+            return []
+
     def _query_one(self, item, meta):
+        if item.get("kind") == "rss":
+            return self._query_rss(item, meta)
         query_text = meta.get("query") or meta.get("title") or ""
         params = {"t": "search", "q": query_text, "limit": "40"}
         if item.get("apikey"):

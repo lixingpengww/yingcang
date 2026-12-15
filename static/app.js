@@ -8,6 +8,27 @@ let studioState = {items:[], events:[], settings:{enabled:true, interval_hours:6
 let lastOffline115Dir = null, selectedBatchIds = new Set(), currentBatchFiles = [], libraryFilter = 'all', libraryItems = [], expandedBatches = new Set();
 let expandedPacks = new Set(), packSelections = new Map(), packViewMode = new Map(), hasActiveSearch = false, nasDestination = '/NAS/影视/电影', nasTvDestination = '/NAS/影视/电视剧';
 let detailMovie = null, followItem = null, librarySearch = '', currentViewName = 'discover', notifyConfig = {};
+let playSession = null, continueItems = [], currentQrUrl = '';
+function formatClock(sec) {
+  sec = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  return (h > 0 ? h + ':' : '') + String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+}
+function applyTheme(mode) {
+  const light = mode === 'light';
+  document.documentElement.dataset.theme = light ? 'light' : 'dark';
+  if ($('theme-toggle')) $('theme-toggle').textContent = light ? '夜间' : '日间';
+  try { localStorage.setItem('yingcang_theme', light ? 'light' : 'dark'); } catch {}
+}
+applyTheme((() => { try { return localStorage.getItem('yingcang_theme') || 'dark'; } catch { return 'dark'; } })());
+function openQrDialog(title, desc, url) {
+  currentQrUrl = url;
+  $('qr-dialog-title').textContent = title;
+  $('qr-dialog-desc').textContent = desc;
+  $('qr-dialog-url').textContent = url;
+  $('qr-dialog-img').src = '/api/qr?text=' + encodeURIComponent(url);
+  $('qr-dialog').showModal();
+}
 function formatNasPath(p) { return String(p || '').replace(/^\/+/, '').replaceAll('/', ' / '); }
 const watchStateNames = {watching:'持续关注', checking:'正在巡检', ready:'待选版本', paused:'已暂停', saved:'已入库', watched:'已看', needs_attention:'需要检查', downloading:'下载入库中'};
 const activeStates = ['queued', 'preparing', 'saving', 'metadata', 'download_wait', 'downloading', 'export_wait', 'export_preparing', 'exporting'];
@@ -193,40 +214,117 @@ async function searchSubtitlesForFile(fileItem, movie) {
     $('play-sub-status').textContent = err.message;
   }
 }
-async function openLibraryPlayer(movie) {
+function attachSubtitleTrack(videoEl, subPath) {
+  videoEl.querySelectorAll('track').forEach(t => t.remove());
+  if (!subPath) return;
+  const track = document.createElement('track');
+  track.kind = 'subtitles';
+  track.srclang = 'zh';
+  track.label = '中文字幕';
+  track.default = true;
+  track.src = '/api/library/subtitle?path=' + encodeURIComponent(subPath);
+  videoEl.append(track);
+  setTimeout(() => { if (videoEl.textTracks && videoEl.textTracks[0]) videoEl.textTracks[0].mode = 'showing'; }, 120);
+}
+function saveCurrentPlayProgress(force = false) {
+  if (!playSession || playSession.currentIdx < 0) return;
+  const v = $('play-video');
+  if (v.hidden || !v.src || !Number.isFinite(v.currentTime) || v.currentTime < 3) return;
+  const now = Date.now();
+  if (!force && now - (playSession.lastSavedAt || 0) < 8000) return;
+  playSession.lastSavedAt = now;
+  const f = playSession.files[playSession.currentIdx];
+  if (!f) return;
+  api('/api/playback/progress', {
+    path: f.path,
+    title: playSession.movie.title + (playSession.files.length > 1 ? (' · ' + f.name) : ''),
+    parent_path: playSession.movie.path,
+    poster: playSession.movie.poster || '',
+    media_type: playSession.movie.media_type || 'movie',
+    position: Math.floor(v.currentTime),
+    duration: Number.isFinite(v.duration) ? Math.floor(v.duration) : 0,
+  }).catch(() => {});
+}
+function playFileAt(idx, resumeSec = 0) {
+  if (!playSession || idx < 0 || idx >= playSession.files.length) return;
+  const f = playSession.files[idx];
+  if (f.is_strm) { toast('STRM 文件请复制地址交给 Infuse / Kodi 播放'); return; }
+  playSession.currentIdx = idx;
+  playSession.lastSavedAt = 0;
+  const streamUrl = openlistBase() + f.stream_path;
+  const v = $('play-video');
+  v.src = streamUrl;
+  v.hidden = false;
+  v.playbackRate = Number($('play-speed').value || 1);
+  // Auto-match subtitle in same NAS folder by filename stem
+  const stem = f.name.replace(/\.[^.]+$/, '').toLowerCase();
+  const matchedSub = playSession.subtitles.find(s => s.name.toLowerCase().startsWith(stem)) || playSession.subtitles[0] || null;
+  $('play-sub-select').value = matchedSub ? matchedSub.path : '';
+  attachSubtitleTrack(v, matchedSub ? matchedSub.path : '');
+  const saved = resumeSec || (continueItems.find(x => x.path === f.path)?.position || 0);
+  if (saved > 5) {
+    v.addEventListener('loadedmetadata', () => {
+      if (v.duration && saved < v.duration - 15) {
+        v.currentTime = saved;
+        toast('已为你续播至 ' + formatClock(saved));
+      }
+    }, {once: true});
+  }
+  $('play-controls').hidden = false;
+  $('play-now-label').textContent = '正在播放：' + f.name;
+  $('play-prev-btn').disabled = idx <= 0;
+  $('play-next-btn').disabled = idx >= playSession.files.length - 1;
+  $('play-qr-btn').hidden = false;
+  v.play().catch(() => {});
+}
+async function openLibraryPlayer(movie, autoPlayPath = null, resumePos = 0) {
   $('play-title').textContent = movie.title + (movie.year ? '（' + movie.year + '）' : '');
   $('play-video').pause(); $('play-video').removeAttribute('src'); $('play-video').hidden = true;
+  $('play-video').querySelectorAll('track').forEach(t => t.remove());
+  $('play-controls').hidden = true; $('play-qr-btn').hidden = true;
   $('play-subtitles-box').hidden = true; $('play-sub-list').replaceChildren();
   $('play-list').replaceChildren(); $('play-status').textContent = '正在读取 NAS 目录中的视频文件…';
   $('play-openlist').href = openlistBase() + movie.path.split('/').map(encodeURIComponent).join('/');
+  playSession = null;
   $('play-dialog').showModal();
   try {
     const r = await api('/api/library/files?path=' + encodeURIComponent(movie.path));
-    const files = r.files || [];
+    const files = (r.files || []).sort((a, b) => naturalCompare(a.name, b.name));
+    const subs = (r.subtitles || []).filter(s => ['.srt', '.vtt'].includes(s.ext));
     if (!files.length) { $('play-status').textContent = '该目录暂未发现常见视频文件，可点下方 OpenList 浏览。'; return; }
-    $('play-status').textContent = '共 ' + files.length + ' 个文件 · 原画直出零转码（电视/手机推荐使用 SMB 或 WebDAV 播放器）';
-    $('play-list').replaceChildren(...files.map(f => {
+    playSession = {movie, files, subtitles: subs, currentIdx: -1, lastSavedAt: 0};
+    $('play-sub-select').replaceChildren(
+      el('option', '', '无外挂字幕'),
+      ...subs.map(s => { const o = el('option', '', s.name); o.value = s.path; return o; }),
+    );
+    $('play-sub-select').options[0].value = '';
+    $('play-status').textContent = '共 ' + files.length + ' 个文件' + (subs.length ? (' · 已发现 ' + subs.length + ' 个外挂字幕（网页播放自动加载）') : '') + ' · 支持续播与倍速';
+    $('play-list').replaceChildren(...files.map((f, idx) => {
       const card = el('article','resource-card'), body = el('div','resource-body');
       card.append(el('span','service-icon ' + (f.is_strm ? 'quark' : 'magnet'), f.is_strm ? 'S' : '播'));
       body.append(el('h3','resource-title',f.name));
       const meta = el('div','resource-meta');
       if (f.is_strm) meta.append(el('span','badge','STRM 秒播'));
       else meta.append(el('span','',bytes(f.size)));
+      const prog = continueItems.find(x => x.path === f.path);
+      if (prog && prog.position > 5) meta.append(el('span','badge amber','看到 ' + formatClock(prog.position)));
       (f.tags || []).forEach(t => meta.append(el('span','badge',t)));
       body.append(meta); card.append(body);
       const streamUrl = openlistBase() + f.stream_path;
       const actions = el('div','resource-actions');
       if (!f.is_strm) {
-        const webPlay = el('button','button primary','网页播放');
-        webPlay.addEventListener('click', () => { $('play-video').src = streamUrl; $('play-video').hidden = false; $('play-video').play().catch(()=>{}); });
+        const webPlay = el('button','button primary', prog && prog.position > 5 ? '继续播放' : '网页播放');
+        webPlay.addEventListener('click', () => playFileAt(idx, prog ? prog.position : 0));
         const pot = el('a','button secondary','PotPlayer'); pot.href = 'potplayer://' + streamUrl;
         const vlc = el('a','text-button','VLC'); vlc.href = 'vlc://' + streamUrl;
         const infuse = el('a','text-button','Infuse'); infuse.href = 'infuse://x-callback-url/play?url=' + encodeURIComponent(streamUrl);
         const subBtn = el('button','text-button','找中文字幕');
         subBtn.addEventListener('click', () => searchSubtitlesForFile(f, movie));
+        const qrBtn = el('button','text-button','扫码播');
+        qrBtn.addEventListener('click', () => openQrDialog('扫码播放 · ' + f.name, '使用手机 / 电视播放器扫码直接播放原画直链', streamUrl));
         const copy = el('button','text-button','复制直链');
         copy.addEventListener('click', async () => { try { await navigator.clipboard.writeText(streamUrl); toast('播放直链已复制'); } catch { toast(streamUrl); } });
-        actions.append(webPlay, pot, vlc, infuse, subBtn, copy);
+        actions.append(webPlay, pot, vlc, infuse, subBtn, qrBtn, copy);
       } else {
         const copy = el('button','button secondary','复制 STRM 地址');
         copy.addEventListener('click', async () => { try { await navigator.clipboard.writeText(streamUrl); toast('STRM 地址已复制，可直接交给 Infuse / Kodi 扫描'); } catch { toast(streamUrl); } });
@@ -234,6 +332,10 @@ async function openLibraryPlayer(movie) {
       }
       card.append(actions); return card;
     }));
+    if (autoPlayPath) {
+      const targetIdx = files.findIndex(x => x.path === autoPlayPath);
+      if (targetIdx >= 0) playFileAt(targetIdx, resumePos);
+    }
   } catch (error) { $('play-status').textContent = error.message; }
 }
 async function loadDiscover(force=false) {
@@ -605,7 +707,7 @@ function filters() {
   const options = [['direct','已核验文件',currentResults.filter(c=>['personal','share'].includes(c.kind)).length], ['magnet','磁力候选',counts.magnet || 0], ['all','全部来源与分享',currentResults.length], ...Object.keys(providerNames).filter(p=>p!=='magnet' && providers.has(p)).map(p=>[p,providerNames[p],counts[p]])];
   const seeded = currentResults.filter(c => c.kind === 'magnet' && c.seeders > 0).length;
   if (seeded) options.splice(2,0,['seeded','有做种记录',seeded]);
-  for (const name of ['扩展频道','APIBay','EZTV','蜜柑计划']) {
+  for (const name of ['扩展频道','APIBay','YTS','Knaben','EZTV','蜜柑计划','Nyaa','动漫花园','自定义 RSS']) {
     const count = currentResults.filter(c => c.supplement === name).length;
     if (count) options.push(['extra-'+name,name,count]);
   }
@@ -929,7 +1031,24 @@ function renderJobs() {
   updateMiniHud();
 }
 async function refreshJobs(){const r=await api('/api/jobs');currentJobs=r.jobs || [];renderJobs();$('refresh-label').textContent='更新于 '+new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});}
+function renderContinueWatching(){
+  const box=$('continue-watching-box'), row=$('continue-watching-row');
+  if(!box || !row)return;
+  const active=continueItems.filter(x=>x.position>5 && (!x.duration || x.position < x.duration - 30));
+  box.hidden=!active.length;
+  if(!active.length)return;
+  row.replaceChildren(...active.slice(0,10).map(item=>{
+    const card=el('button','continue-card');card.type='button';
+    const pct=item.duration>0?Math.min(100,Math.round(item.position*100/item.duration)):15;
+    const bar=el('div','continue-bar'), fill=el('i');fill.style.width=pct+'%';bar.append(fill);
+    const t=el('strong','',item.title);t.title=item.title;
+    card.append(t,el('small','','上次看到 '+formatClock(item.position)+(item.duration?' / '+formatClock(item.duration):'')),bar);
+    card.addEventListener('click',()=>openLibraryPlayer({title:item.title.split(' · ')[0],path:item.parent_path,poster:item.poster,media_type:item.media_type}, item.path, item.position));
+    return card;
+  }));
+}
 function renderLibrary(){
+  renderContinueWatching();
   const visible=libraryItems.filter(m=>{
     if(libraryFilter!=='all' && (m.media_type || 'movie')!==libraryFilter)return false;
     if(librarySearch){
@@ -941,8 +1060,12 @@ function renderLibrary(){
   $('library-grid').replaceChildren(...visible.map(m=>movieCard(m,true)));$('library-empty').hidden=!!visible.length;
 }
 async function loadLibrary(){
-  try{const r=await api('/api/library');libraryItems=r.items || [];renderLibrary();}
-  catch(error){toast(error.message);}
+  try{
+    const [r, prog] = await Promise.all([api('/api/library'), api('/api/playback/progress').catch(()=>({items:[]}))]);
+    libraryItems=r.items || [];
+    continueItems=prog.items || [];
+    renderLibrary();
+  }catch(error){toast(error.message);}
 }
 function setAddKind(kind){
   addKind=kind;document.querySelectorAll('#add-tabs [data-kind]').forEach(b=>b.classList.toggle('active',b.dataset.kind===kind));
@@ -956,12 +1079,13 @@ function setAddKind(kind){
 function openAdd(){ $('add-title').value=$('movie-query').value;$('add-torrent-file').value='';setAddKind(addKind);$('add-dialog').showModal();}
 function renderIndexers(items){
   const list=$('indexer-list');
-  if(!items || !items.length){list.replaceChildren(el('p','muted small','尚未配置 Torznab 索引器（当前默认使用 PanSou 聚合与本机源）。'));return;}
+  if(!items || !items.length){list.replaceChildren(el('p','muted small','尚未配置外部 Torznab / 自定义 RSS 源（当前默认使用 PanSou、内置多源与本机源）。'));return;}
   list.replaceChildren(...items.map(item=>{
     const row=el('div','connection-row'),info=el('div');
-    info.append(el('strong','',item.name),el('p','',item.url+(item.last_error?' · 最近异常：'+item.last_error:item.last_ok?' · 正常':'')));
+    const tag=item.kind==='rss'?' [RSS]':' [Torznab]';
+    info.append(el('strong','',item.name+tag),el('p','',item.url+(item.last_error?' · 最近异常：'+item.last_error:item.last_ok?' · 正常':'')));
     const del=el('button','text-button','移除');
-    del.addEventListener('click',async()=>{if(!confirm('移除索引器“'+item.name+'”？'))return;try{const r=await api('/api/indexers/'+item.id+'/delete',{});renderIndexers(r.indexers);toast('已移除索引器');}catch(e){toast(e.message);}});
+    del.addEventListener('click',async()=>{if(!confirm('移除来源“'+item.name+'”？'))return;try{const r=await api('/api/indexers/'+item.id+'/delete',{});renderIndexers(r.indexers);toast('已移除来源');}catch(e){toast(e.message);}});
     row.append(info,del);return row;
   }));
 }
@@ -1062,6 +1186,8 @@ function renderWatchlist(){
   $('radar-enabled').checked=!!studioState.settings?.enabled;$('radar-interval').value=String(studioState.settings?.interval_hours || 6);
   if ($('auto-rename-toggle')) $('auto-rename-toggle').checked = !!studioState.settings?.auto_rename;
   if ($('restore-disguised-toggle')) $('restore-disguised-toggle').checked = studioState.settings?.restore_disguised !== false;
+  if ($('auto-nfo-toggle')) $('auto-nfo-toggle').checked = studioState.settings?.auto_write_nfo !== false;
+  if ($('auto-clean-cloud-toggle')) $('auto-clean-cloud-toggle').checked = !!studioState.settings?.auto_clean_cloud;
   const visible=items.filter(watchMatches);
   $('watch-grid').replaceChildren(...visible.map(i=>{
     const card=el('article','watch-card');card.append(poster(i.poster,i.title));
@@ -1122,6 +1248,9 @@ async function boot(){
     renderNotifications(r.notifications || {});
     if ($('auto-rename-toggle')) $('auto-rename-toggle').checked = !!r.auto_rename;
     if ($('restore-disguised-toggle')) $('restore-disguised-toggle').checked = r.restore_disguised !== false;
+    if ($('auto-nfo-toggle')) $('auto-nfo-toggle').checked = r.auto_write_nfo !== false;
+    if ($('auto-clean-cloud-toggle')) $('auto-clean-cloud-toggle').checked = !!r.auto_clean_cloud;
+    if ($('mcp-status-text')) $('mcp-status-text').textContent = r.mcp_enabled ? '已启用 MCP 访问令牌（端点：' + location.origin + '/api/mcp，Bearer 鉴权）。如需重新查看请点下方轮换令牌。' : '未启用。生成访问令牌后，你的 AI 助手可直接通过 POST /api/mcp 查 NAS 片库、跨多源搜片与管理想看片单（绝不擅自下载）。';
     renderJobs();refreshStudio().catch(()=>{});const startView=location.hash.slice(1) || (location.pathname==='/studio'?'watchlist':'discover');view(startView,false);loadDiscover();clearInterval(jobTimer);jobTimer=setInterval(()=>{if(signedIn){refreshJobs().catch(()=>$('refresh-label').textContent='正在重新连接');if(!$('view-watchlist').hidden)refreshStudio().catch(()=>{});}},5000);
     clearInterval(discoverTimer);discoverTimer=setInterval(()=>{if(signedIn && !document.hidden && !$('view-discover').hidden && Date.now()-discoverCheckedAt>=3600000)loadDiscover();},60000);
   }catch{showLogin();}
@@ -1152,10 +1281,21 @@ $('cloud-prev').addEventListener('click',()=>{if(fileBrowser && fileBrowser.page
 $('cloud-next').addEventListener('click',()=>{if(fileBrowser){fileBrowser.page++;loadCloudFolder();}});
 $('add-tabs').addEventListener('click',e=>{const b=e.target.closest('[data-kind]');if(b)setAddKind(b.dataset.kind);});
 $('add-form').addEventListener('submit',async e=>{e.preventDefault();const b=e.submitter;b.disabled=true;$('add-error').textContent='';try{if(addKind==='share' || addKind==='baidu' || addKind==='115'){$('add-dialog').close();await beginSearch($('add-title').value.trim(),$('add-url').value.trim(),$('add-code').value.trim(),addKind==='share'?'quark':addKind);}else{const file=$('add-torrent-file').files[0];if(file){const fd=new FormData();fd.append('file',file);fd.append('title',$('add-title').value.trim());const resp=await fetch('/api/torrents/upload',{method:'POST',credentials:'same-origin',headers:{'X-CSRF-Token':csrf,Accept:'application/json'},body:fd});const r=await resp.json();if(!resp.ok||r.error)throw new Error(r.error||'种子解析失败');$('add-dialog').close();confirmMagnet(r.candidate,r.metadata);}else{const raw=$('add-url').value.trim();if(!raw)throw new Error('请粘贴磁力链接或选择 .torrent 文件');const r=await api('/api/magnets/preview',{title:$('add-title').value.trim(),magnet:raw});$('add-dialog').close();if((r.candidates || []).length > 1){hasActiveSearch=true;view('search');$('search-intro').hidden=true;$('search-content').hidden=false;currentResults=r.candidates;sourceFilter='magnet';filters();subject({query:'批量磁力导入',title:'批量磁力导入（'+r.candidates.length+' 条）'});$('search-stage').textContent='已解析 '+r.candidates.length+' 条磁力，请逐条选择下载';renderResults();}else{confirmMagnet(r.candidate);}}}}catch(error){$('add-error').textContent=error.message;if(!$('add-dialog').open)$('add-dialog').showModal();}finally{b.disabled=false;}});
-$('play-dialog').addEventListener('close',()=>{$('play-video').pause();$('play-video').removeAttribute('src');$('play-subtitles-box').hidden=true;});
+$('play-dialog').addEventListener('close',()=>{saveCurrentPlayProgress(true);$('play-video').pause();$('play-video').removeAttribute('src');$('play-video').querySelectorAll('track').forEach(t=>t.remove());$('play-controls').hidden=true;$('play-subtitles-box').hidden=true;if(!$('view-library').hidden)loadLibrary();});
+$('play-video').addEventListener('timeupdate',()=>saveCurrentPlayProgress(false));
+$('play-video').addEventListener('pause',()=>saveCurrentPlayProgress(true));
+$('play-video').addEventListener('ended',()=>{saveCurrentPlayProgress(true);if(playSession && playSession.currentIdx + 1 < playSession.files.length){toast('本集播放完毕，正在切换下一集');playFileAt(playSession.currentIdx + 1, 0);}});
+$('play-prev-btn').addEventListener('click',()=>{if(playSession && playSession.currentIdx > 0){saveCurrentPlayProgress(true);playFileAt(playSession.currentIdx - 1, 0);}});
+$('play-next-btn').addEventListener('click',()=>{if(playSession && playSession.currentIdx + 1 < playSession.files.length){saveCurrentPlayProgress(true);playFileAt(playSession.currentIdx + 1, 0);}});
+$('play-speed').addEventListener('change',()=>{$('play-video').playbackRate = Number($('play-speed').value || 1);});
+$('play-sub-select').addEventListener('change',()=>{attachSubtitleTrack($('play-video'), $('play-sub-select').value);});
+$('play-qr-btn').addEventListener('click',()=>{if(!playSession || playSession.currentIdx < 0)return;const f=playSession.files[playSession.currentIdx];openQrDialog('扫码播放 · ' + f.name, '用手机 / 电视播放器扫码播放当前原画直链', openlistBase() + f.stream_path);});
+if($('library-qr-btn'))$('library-qr-btn').addEventListener('click',()=>{const baseDir=nasDestination.replace(/\/[^/]+$/,'')||nasDestination;openQrDialog('扫码挂载家庭片库（WebDAV）','在 MarcoMovie / Infuse / VidHub / Kodi 中扫码即可快速添加 OpenList WebDAV 地址',openlistBase()+'/dav'+baseDir);});
+if($('qr-dialog-copy'))$('qr-dialog-copy').addEventListener('click',async()=>{try{await navigator.clipboard.writeText(currentQrUrl);toast('地址已复制');}catch{toast(currentQrUrl);}});
+if($('theme-toggle'))$('theme-toggle').addEventListener('click',()=>{const cur=document.documentElement.dataset.theme==='light'?'dark':'light';applyTheme(cur);});
 $('play-sub-close').addEventListener('click',()=>{$('play-subtitles-box').hidden=true;});
-$('test-indexer').addEventListener('click',async()=>{const b=$('test-indexer');b.disabled=true;$('indexer-status').textContent='正在测试 Torznab 连通性…';try{await api('/api/indexers/test',{url:$('indexer-url').value.trim(),apikey:$('indexer-key').value.trim()});$('indexer-status').textContent='连接成功，索引器返回有效 Torznab 能力清单';}catch(err){$('indexer-status').textContent=err.message;}finally{b.disabled=false;}});
-$('indexer-form').addEventListener('submit',async e=>{e.preventDefault();const b=e.submitter;b.disabled=true;$('indexer-status').textContent='正在保存索引器…';try{const r=await api('/api/indexers',{name:$('indexer-name').value.trim(),url:$('indexer-url').value.trim(),apikey:$('indexer-key').value.trim()});$('indexer-name').value='';$('indexer-url').value='';$('indexer-key').value='';renderIndexers(r.indexers);$('indexer-status').textContent='索引器已保存，搜索时自动聚合';toast('Torznab 索引器已添加');}catch(err){$('indexer-status').textContent=err.message;}finally{b.disabled=false;}});
+$('test-indexer').addEventListener('click',async()=>{const b=$('test-indexer');b.disabled=true;const kind=$('indexer-kind').value;$('indexer-status').textContent='正在测试连通性…';try{await api('/api/indexers/test',{url:$('indexer-url').value.trim(),apikey:$('indexer-key').value.trim(),kind});$('indexer-status').textContent='连接成功，返回有效 XML / RSS 数据';}catch(err){$('indexer-status').textContent=err.message;}finally{b.disabled=false;}});
+$('indexer-form').addEventListener('submit',async e=>{e.preventDefault();const b=e.submitter;b.disabled=true;const kind=$('indexer-kind').value;$('indexer-status').textContent='正在保存来源…';try{const r=await api('/api/indexers',{name:$('indexer-name').value.trim(),url:$('indexer-url').value.trim(),apikey:$('indexer-key').value.trim(),kind});$('indexer-name').value='';$('indexer-url').value='';$('indexer-key').value='';renderIndexers(r.indexers);$('indexer-status').textContent='来源已保存，搜索时自动聚合';toast('自定义片源已添加');}catch(err){$('indexer-status').textContent=err.message;}finally{b.disabled=false;}});
 $('confirm-download').addEventListener('click',()=>{if(pendingMagnet)queue(pendingMagnet,$('confirm-download'));});
 $('confirm-115-offline').addEventListener('click',async()=>{
   if(!pendingMagnet)return;
@@ -1208,7 +1348,27 @@ $('watch-filters').addEventListener('click',e=>{const b=e.target.closest('[data-
 $('identify-title').addEventListener('click',async()=>{const b=$('identify-title');b.disabled=true;try{const r=await api('/api/studio/identify',{query:$('watch-title').value.trim()});const matches=r.metadata?.subjects || [];$('identified-titles').replaceChildren(...matches.map(m=>{const x=el('button','',m.title+(m.year?' '+m.year:''));x.type='button';x.addEventListener('click',()=>{$('watch-title').value=m.title;$('watch-year').value=m.year || '';pendingWatchPoster=m.poster || '';});return x;}));if(!matches.length)toast('暂未匹配到豆瓣词条，可直接按填写片名加入');}catch(e){toast(e.message);}finally{b.disabled=false;}});
 $('watch-title').addEventListener('input',()=>{pendingWatchPoster='';});
 $('watch-form').addEventListener('submit',async e=>{e.preventDefault();const b=e.submitter;b.disabled=true;$('watch-error').textContent='';try{const before=$('watch-date').value?new Date($('watch-date').value+'T00:00:00').getTime()/1000:0;const r=await api('/api/studio/items',{title:$('watch-title').value.trim(),year:$('watch-year').value.trim(),media_type:$('watch-type').value,quality:$('watch-quality').value,not_before:before,poster:pendingWatchPoster});$('watch-dialog').close();await refreshStudio();view('watchlist');toast(r.reused?'这部影片已在想看片单里':'已记入想看片单，定时巡检后等你选版本');}catch(err){$('watch-error').textContent=err.message;}finally{b.disabled=false;}});
-$('radar-settings-form').addEventListener('submit',async e=>{e.preventDefault();const b=e.submitter;b.disabled=true;try{await api('/api/studio/settings',{enabled:$('radar-enabled').checked,interval_hours:Number($('radar-interval').value),auto_rename:$('auto-rename-toggle').checked,restore_disguised:$('restore-disguised-toggle').checked});await refreshStudio();toast('巡检与整理设置已保存');}catch(err){toast(err.message);}finally{b.disabled=false;}});
+$('radar-settings-form').addEventListener('submit',async e=>{e.preventDefault();const b=e.submitter;b.disabled=true;try{await api('/api/studio/settings',{enabled:$('radar-enabled').checked,interval_hours:Number($('radar-interval').value),auto_rename:$('auto-rename-toggle').checked,restore_disguised:$('restore-disguised-toggle').checked,auto_write_nfo:$('auto-nfo-toggle').checked,auto_clean_cloud:$('auto-clean-cloud-toggle').checked});await refreshStudio();toast('巡检与整理设置已保存');}catch(err){toast(err.message);}finally{b.disabled=false;}});
+if($('mcp-generate-btn'))$('mcp-generate-btn').addEventListener('click',async()=>{
+  const b=$('mcp-generate-btn');b.disabled=true;
+  try{
+    const r=await api('/api/mcp/token',{clear:false});
+    $('mcp-status-text').textContent='已生成新令牌（仅展示这一次，请立即复制保存）：';
+    const snippet=JSON.stringify({mcpServers:{yingcang:{url:location.origin+'/api/mcp',headers:{Authorization:'Bearer '+r.token}}}},null,2);
+    $('mcp-token-box').textContent=snippet;$('mcp-token-box').hidden=false;
+    toast('MCP 令牌已生成');
+  }catch(err){toast(err.message);}finally{b.disabled=false;}
+});
+if($('mcp-clear-btn'))$('mcp-clear-btn').addEventListener('click',async()=>{
+  if(!confirm('关闭 MCP 接口并吊销当前令牌？'))return;
+  const b=$('mcp-clear-btn');b.disabled=true;
+  try{
+    await api('/api/mcp/token',{clear:true});
+    $('mcp-token-box').hidden=true;$('mcp-token-box').textContent='';
+    $('mcp-status-text').textContent='未启用。生成访问令牌后，你的 AI 助手可直接通过 POST /api/mcp 查 NAS 片库、跨多源搜片与管理想看片单（绝不擅自下载）。';
+    toast('MCP 接口已关闭');
+  }catch(err){toast(err.message);}finally{b.disabled=false;}
+});
 $('notify-settings-form').addEventListener('submit',async e=>{
   e.preventDefault();const b=e.submitter;b.disabled=true;$('notify-status').textContent='正在保存通知设置…';
   const pickSecret=(id, configured)=>{const v=$(id).value.trim();if(v.toUpperCase()==='CLEAR')return '';if(!v && configured)return '__KEEP__';return v;};

@@ -19,7 +19,11 @@ from flask import Blueprint, jsonify, render_template, request
 from services import ServiceError, normalize
 from media import poster_url
 
-SETTINGS = {'enabled': True, 'interval_hours': 6, 'auto_rename': False, 'restore_disguised': True}
+SETTINGS = {
+    'enabled': True, 'interval_hours': 6,
+    'auto_rename': False, 'restore_disguised': True,
+    'auto_write_nfo': True, 'auto_clean_cloud': False,
+}
 DOUBAN_DEFAULTS = {'uid': '', 'auto_sync': True, 'last_sync': 0, 'last_count': 0, 'last_error': ''}
 DOUBAN_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148'
 EDIT_FIELDS = {'state','monitoring','manual_requested','next_check','last_checked','last_attempt',
@@ -132,7 +136,21 @@ class StudioStore:
                 CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT,
                     item_id TEXT, title TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL, created_at REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS playback_progress (
+                    path TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    parent_path TEXT NOT NULL DEFAULT '',
+                    poster TEXT NOT NULL DEFAULT '',
+                    media_type TEXT NOT NULL DEFAULT 'movie',
+                    position REAL NOT NULL DEFAULT 0,
+                    duration REAL NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL
+                );
             ''')
+            try:
+                db.execute('PRAGMA journal_mode=WAL')
+            except sqlite3.OperationalError:
+                pass
             cols = {r[1] for r in db.execute('PRAGMA table_info(watch_items)')}
             if 'check_return_state' not in cols:
                 db.execute('ALTER TABLE watch_items ADD COLUMN check_return_state TEXT')
@@ -256,13 +274,76 @@ class StudioStore:
         interval = values.get('interval_hours', current['interval_hours'])
         auto_rename = values.get('auto_rename', current['auto_rename'])
         restore_disguised = values.get('restore_disguised', current['restore_disguised'])
+        auto_write_nfo = values.get('auto_write_nfo', current['auto_write_nfo'])
+        auto_clean_cloud = values.get('auto_clean_cloud', current['auto_clean_cloud'])
         if (type(enabled) is not bool or type(interval) is not int or interval not in {1,6,12,24}
-                or type(auto_rename) is not bool or type(restore_disguised) is not bool):
+                or type(auto_rename) is not bool or type(restore_disguised) is not bool
+                or type(auto_write_nfo) is not bool or type(auto_clean_cloud) is not bool):
             raise ServiceError('请选择有效的巡检与整理设置')
-        result = {'enabled':enabled, 'interval_hours':interval, 'auto_rename':auto_rename, 'restore_disguised':restore_disguised}
+        result = {
+            'enabled': enabled, 'interval_hours': interval,
+            'auto_rename': auto_rename, 'restore_disguised': restore_disguised,
+            'auto_write_nfo': auto_write_nfo, 'auto_clean_cloud': auto_clean_cloud,
+        }
         with self.connect() as db:
             db.execute('UPDATE settings SET value=? WHERE id=1', (json.dumps(result),))
         return result
+
+    def save_progress(self, path, title, position, duration=0, parent_path='', poster='', media_type='movie'):
+        clean_path = str(path or '').strip()
+        if not clean_path or len(clean_path) > 500 or '..' in clean_path.split('/') or '\\' in clean_path:
+            raise ServiceError('播放路径无效')
+        try:
+            pos = max(0.0, float(position or 0))
+            dur = max(0.0, float(duration or 0))
+        except (TypeError, ValueError):
+            raise ServiceError('播放进度数值无效') from None
+        clean_title = str(title or Path(clean_path).name).strip()[:160]
+        clean_parent = str(parent_path or (clean_path.rsplit('/', 1)[0] if '/' in clean_path else '')).strip()[:500]
+        clean_poster = poster_url(poster) if poster else ''
+        mtype = 'tv' if media_type == 'tv' else 'movie'
+        now = time.time()
+        with self.connect() as db:
+            db.execute(
+                '''INSERT OR REPLACE INTO playback_progress
+                   (path, title, parent_path, poster, media_type, position, duration, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+                (clean_path, clean_title, clean_parent, clean_poster, mtype, pos, dur, now),
+            )
+            db.execute(
+                '''DELETE FROM playback_progress WHERE path NOT IN
+                   (SELECT path FROM playback_progress ORDER BY updated_at DESC LIMIT 60)'''
+            )
+        return {'path': clean_path, 'title': clean_title, 'parent_path': clean_parent, 'poster': clean_poster,
+                'media_type': mtype, 'position': pos, 'duration': dur, 'updated_at': now}
+
+    def list_progress(self, limit=24):
+        with self.connect() as db:
+            rows = db.execute(
+                'SELECT * FROM playback_progress ORDER BY updated_at DESC LIMIT ?',
+                (min(max(int(limit), 1), 60),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_progress(self, path):
+        with self.connect() as db:
+            db.execute('DELETE FROM playback_progress WHERE path=?', (str(path or ''),))
+
+    def mcp_token(self):
+        with self.connect() as db:
+            row = db.execute('SELECT value FROM settings WHERE id=3').fetchone()
+        if not row:
+            return ''
+        try:
+            return str(json.loads(row[0]).get('token') or '')
+        except ValueError:
+            return ''
+
+    def rotate_mcp_token(self, clear=False):
+        token = '' if clear else ('yc_mcp_' + secrets.token_urlsafe(24))
+        with self.connect() as db:
+            db.execute('INSERT OR REPLACE INTO settings(id, value) VALUES (3, ?)', (json.dumps({'token': token}),))
+        return token
 
     def bind_follow(self, item_id, share_url='', share_provider='', share_code='', auto_follow=False):
         item = self.get(item_id)

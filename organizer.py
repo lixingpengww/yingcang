@@ -5,6 +5,7 @@ import hashlib
 import re
 from pathlib import Path
 from urllib.parse import quote, urlparse
+from xml.sax.saxutils import escape as xml_escape
 
 import requests
 
@@ -234,3 +235,118 @@ def fetch_subtitle_bytes(url: str) -> bytes:
     if len(buf) < 16:
         raise ServiceError("下载的字幕文件内容为空")
     return bytes(buf)
+
+
+_SUB_AD_PATTERNS = (
+    re.compile(r"(?:本字幕由|字幕组招新|公众号|微信搜索|关注微博|请勿用于商业|严禁倒卖|赌博|澳门首家|荷官)", re.I),
+)
+
+
+def decode_subtitle_text(raw: bytes) -> str:
+    """Decode subtitle bytes trying UTF-8/UTF-16/GB18030/Big5 to avoid garbled Chinese."""
+    if not raw:
+        return ""
+    for enc in ("utf-8-sig", "utf-8", "utf-16", "gb18030", "big5"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def clean_subtitle_bytes(raw: bytes) -> bytes:
+    """Normalize subtitle encoding to UTF-8 and strip common spam/ad lines."""
+    text = decode_subtitle_text(raw).replace("\r\n", "\n").replace("\r", "\n")
+    cleaned_lines = []
+    for line in text.split("\n"):
+        if any(rx.search(line) for rx in _SUB_AD_PATTERNS):
+            continue
+        cleaned_lines.append(line)
+    return ("\n".join(cleaned_lines).strip() + "\n").encode("utf-8")
+
+
+def srt_to_vtt(raw: bytes) -> bytes:
+    """Convert SRT (or existing VTT) bytes to clean UTF-8 WebVTT for HTML5 <video><track>."""
+    text = decode_subtitle_text(raw).replace("\r\n", "\n").replace("\r", "\n").strip()
+    if text.startswith("WEBVTT"):
+        return (text + "\n").encode("utf-8")
+    out = ["WEBVTT", ""]
+    ts_re = re.compile(r"^(\d{1,2}:\d{2}:\d{2}),(\d{3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}),(\d{3})(.*)$")
+    for line in text.split("\n"):
+        if any(rx.search(line) for rx in _SUB_AD_PATTERNS):
+            continue
+        m = ts_re.match(line.strip())
+        if m:
+            out.append(f"{m.group(1)}.{m.group(2)} --> {m.group(3)}.{m.group(4)}{m.group(5)}")
+        else:
+            out.append(line)
+    return ("\n".join(out) + "\n").encode("utf-8")
+
+
+def build_media_nfo(title: str, year: str = "", media_type: str = "movie", summary: str = "", rating: str = "", genres=None, casts=None) -> bytes:
+    """Generate Kodi/Infuse/Jellyfin/Emby compatible UTF-8 XML .nfo metadata."""
+    root_tag = "tvshow" if media_type == "tv" else "movie"
+    lines = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>', f"<{root_tag}>"]
+    lines.append(f"  <title>{xml_escape(str(title or '').strip())}</title>")
+    if year and re.fullmatch(r"(19|20)\d{2}", str(year).strip()):
+        lines.append(f"  <year>{xml_escape(str(year).strip())}</year>")
+    if rating:
+        lines.append(f"  <rating>{xml_escape(str(rating).strip())}</rating>")
+    if summary:
+        lines.append(f"  <plot>{xml_escape(str(summary).strip()[:1000])}</plot>")
+    for g in (genres or [])[:6]:
+        if g:
+            lines.append(f"  <genre>{xml_escape(str(g).strip())}</genre>")
+    for actor in (casts or [])[:8]:
+        if actor:
+            lines.append(f"  <actor><name>{xml_escape(str(actor).strip())}</name></actor>")
+    lines.append(f"</{root_tag}>")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def fetch_poster_bytes(poster_url: str) -> bytes | None:
+    """Fetch a Douban poster image (strictly allowlisted host, <= 3 MiB)."""
+    url = str(poster_url or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname or not re.fullmatch(r"img\d*\.doubanio\.com", parsed.hostname):
+        return None
+    session = requests.Session()
+    session.trust_env = False
+    try:
+        with session.get(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://movie.douban.com/"}, timeout=(4, 10), stream=True, allow_redirects=False) as resp:
+            if resp.status_code != 200:
+                return None
+            buf = bytearray()
+            for chunk in resp.iter_content(16384):
+                buf.extend(chunk)
+                if len(buf) > 3 * 1024 * 1024:
+                    return None
+            return bytes(buf) if len(buf) > 256 else None
+    except requests.RequestException:
+        return None
+
+
+def write_nfo_and_poster(openlist_client, nas_dir: str, title: str, year: str = "", media_type: str = "movie", poster_url: str = "", summary: str = "", rating: str = ""):
+    """Best-effort write of movie.nfo / tvshow.nfo and poster.jpg into NAS dir if missing."""
+    try:
+        existing_names = {x.get("name", "").lower() for x in openlist_client.files(nas_dir)}
+    except Exception:
+        existing_names = set()
+    written = []
+    nfo_name = "tvshow.nfo" if media_type == "tv" else "movie.nfo"
+    if nfo_name not in existing_names and title:
+        try:
+            nfo_bytes = build_media_nfo(title, year=year, media_type=media_type, summary=summary, rating=rating)
+            upload_text_to_openlist(openlist_client, nas_dir, nfo_name, nfo_bytes)
+            written.append(nfo_name)
+        except Exception:
+            pass
+    if "poster.jpg" not in existing_names and poster_url:
+        try:
+            img_bytes = fetch_poster_bytes(poster_url)
+            if img_bytes:
+                upload_text_to_openlist(openlist_client, nas_dir, "poster.jpg", img_bytes)
+                written.append("poster.jpg")
+        except Exception:
+            pass
+    return written

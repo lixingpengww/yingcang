@@ -2,6 +2,23 @@
 
 All notable changes to **YingCang (映仓)** are documented here.
 
+## [v1.2.0] - 2026-12-15
+
+### Added
+- **影视资源来源大幅拓展**：
+  - 内置新增 **YTS.MX**（高清 BluRay/WEB-DL 电影库）、**Knaben**（多站聚合磁力元搜索，覆盖 1337x / RARBG / RuTracker / TPB 等）、**Nyaa**（动漫与日韩/东亚影视 RSS）与 **动漫花园（DMHY）** RSS；
+  - 索引器配置升级支持**自定义搜索 RSS 源**（任意带 `{query}` 占位的 RSS 订阅源），与原有 Torznab（Prowlarr / Jackett）统一管理并自动并发聚合。
+- **网页播放器全面升级**：
+  - SQLite WAL 持久化播放进度，片库顶部新增**继续观看**横排卡片，点开自动续播；
+  - 自动扫描 NAS 同目录 `.srt`/`.vtt` 外挂字幕并实时转成 UTF-8 WebVTT 挂载进 `<video>`（支持字幕编码自动纠偏与广告行清洗）；
+  - 新增**倍速调节（1.0x~2.0x）**、剧集**上一集 / 下一集**自动连播，以及**扫码给手机 / 电视播** & **片库 WebDAV 扫码挂载**（适配 MarcoMovie / Infuse / VidHub / Kodi）。
+- **入库自动化增强**：
+  - 可选在入库 / 生成 STRM 时自动写入 Kodi/Infuse 兼容的 **`movie.nfo` / `tvshow.nfo` 与 `poster.jpg`**；
+  - 可选开启**NAS 核对入库后自动清理夸克 / 115 临时转存副本**（严格保护个人网盘既有文件，绝不误删）。
+- **内置轻量 AI MCP 接口 (`mcp_server.py`)**：通过「连接与设置」生成 Bearer 令牌即可让 Claude / Cursor / Antigravity 通过 `POST /api/mcp` 直接查 NAS 片库、跨多源搜片与管理想看片单。
+- **日间 / 夜间双主题切换**：顶部栏一键切换并持久化保存。
+- **一键脚本与开源安全门禁**：新增支持 `GH_PROXY` / `IMAGE_PROXY` 国内加速的 `install.sh` / `uninstall.sh`，新增 CI 自动化隐私防泄露检查脚本 `scripts/privacy_check.py` 以及 `SECURITY.md` / `DISCLAIMER.md`。
+
 ## [v1.1.0] - 2026-12-15
 
 ### Added

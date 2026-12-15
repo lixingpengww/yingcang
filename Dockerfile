@@ -6,7 +6,7 @@ RUN apk add --no-cache su-exec \
     && adduser -D -u 1000 -G appuser appuser
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir --disable-pip-version-check -r /app/requirements.txt
-COPY app.py services.py baidu.py p115.py indexers.py extra_sources.py media.py torrents.py scheduling.py studio.py organizer.py notifier.py /app/
+COPY app.py services.py baidu.py p115.py indexers.py extra_sources.py media.py torrents.py scheduling.py studio.py organizer.py notifier.py mcp_server.py /app/
 COPY templates /app/templates
 COPY static /app/static
 COPY entrypoint.sh /app/entrypoint.sh

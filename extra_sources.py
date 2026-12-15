@@ -21,7 +21,12 @@ ENDPOINTS = {
     'eztv': 'https://eztvx.to/api/get-torrents',
     'movie': 'https://apibay.org/q.php',
     'anime': 'https://mikanani.me/RSS/Search',
+    'yts': 'https://yts.mx/api/v2/list_movies.json',
+    'nyaa': 'https://nyaa.si/',
+    'dmhy': 'https://share.dmhy.org/topics/rss/rss.xml',
+    'knaben': 'https://api.knaben.org/v1',
 }
+NYAA_NS = 'https://nyaa.si/xmlns/nyaa'
 _cache = OrderedDict()
 _cooldown = {}
 _lock = threading.Lock()
@@ -171,6 +176,193 @@ def anime(meta):
             continue
         out.append(_candidate(meta, '蜜柑计划', name, match[1], enc.get('length'),
                               tv=not re.search(r'剧场版|劇場版|电影|Movie', name, re.I)))
+    return _unique(out, 20)
+
+
+def _post_json(key, payload):
+    """Fixed HTTPS JSON POST endpoint with caching, cooldown, and 512 KiB size cap."""
+    cache_key = key, json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    now = time.monotonic()
+    with _lock:
+        saved = _cache.get(cache_key)
+        if saved and now - saved[0] < 300:
+            return saved[1]
+        if _cooldown.get(key, 0) > now:
+            raise ServiceError('上游暂时不可用')
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            with session.post(ENDPOINTS[key], json=payload, timeout=(3, 6),
+                              allow_redirects=False, stream=True) as r:
+                if r.status_code != 200:
+                    raise ServiceError('上游响应异常')
+                buf = bytearray()
+                for chunk in r.iter_content(16384):
+                    if len(buf) + len(chunk) > 512 * 1024 or time.monotonic() - now > 9:
+                        raise ServiceError('响应超过限制')
+                    buf.extend(chunk)
+                raw = bytes(buf)
+    except (requests.RequestException, ServiceError):
+        with _lock:
+            _cooldown[key] = time.monotonic() + 120
+        raise
+    with _lock:
+        _cache[cache_key] = (now, raw)
+        while len(_cache) > 16 or sum(len(e[1]) for e in _cache.values()) > 2 * 1024 * 1024:
+            _cache.popitem(last=False)
+    return raw
+
+
+def _parse_human_size(text):
+    m = re.search(r'(\d+(?:\.\d+)?)\s*(TiB|GiB|MiB|KiB|TB|GB|MB|KB|B)\b', str(text or ''), re.I)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    scale = {
+        'b': 1, 'kb': 1000, 'kib': 1024, 'mb': 1000**2, 'mib': 1024**2,
+        'gb': 1000**3, 'gib': 1024**3, 'tb': 1000**4, 'tib': 1024**4,
+    }.get(unit, 1)
+    return int(val * scale)
+
+
+def yts(meta):
+    """YTS.MX official JSON API: high-quality BluRay/WEB-DL movies with exact hashes and seeds."""
+    title = _title(meta.get('original_title') or meta['title'])
+    if len(normalize(title)) < 2:
+        return []
+    data = json.loads(_read('yts', {'query_term': title, 'limit': 10, 'sort_by': 'seeds'}))
+    movies_list = ((data.get('data') or {}).get('movies')) if isinstance(data, dict) else []
+    if not isinstance(movies_list, list):
+        return []
+    out = []
+    wanted_year = str(meta.get('year') or '').strip()
+    for mv in movies_list[:10]:
+        if not isinstance(mv, dict):
+            continue
+        mv_title = str(mv.get('title_english') or mv.get('title') or '').strip()
+        mv_year = str(mv.get('year') or '').strip()
+        if normalize(title) not in normalize(mv_title) and normalize(mv_title) not in normalize(title):
+            continue
+        if wanted_year and mv_year and abs(int(mv_year) - int(wanted_year)) > 1:
+            continue
+        for tor in (mv.get('torrents') or [])[:6]:
+            if not isinstance(tor, dict):
+                continue
+            q = str(tor.get('quality') or '').strip()
+            t_type = str(tor.get('type') or '').strip().upper()
+            codec = str(tor.get('video_codec') or '').strip()
+            label = ' '.join(x for x in (mv_title, mv_year, q, t_type, codec) if x)
+            out.append(_candidate(
+                meta, 'YTS', label, tor.get('hash'),
+                tor.get('size_bytes'), tor.get('seeds'), tv=False,
+            ))
+    return _unique(out, 18)
+
+
+def nyaa(meta):
+    """Nyaa.si public RSS: anime, J-drama, K-drama, and Chinese/English subbed releases."""
+    title = _title(meta.get('original_title') or meta['title'])
+    if len(normalize(title)) < 2:
+        return []
+    raw = _read('nyaa', {'page': 'rss', 'q': title, 'c': '0_0', 'f': '0'})
+    if b'<!DOCTYPE' in raw or b'<!ENTITY' in raw or b'\0' in raw:
+        raise ValueError('unexpected RSS declaration')
+    root = ET.fromstring(raw)
+    if root.tag != 'rss':
+        raise ValueError('invalid feed')
+    out = []
+    norm_t = normalize(title)
+    norm_cn = normalize(_title(meta.get('title') or ''))
+    for item in root.findall('./channel/item')[:80]:
+        name = (item.findtext('title') or '').strip()
+        if not name:
+            continue
+        norm_name = normalize(name)
+        if norm_t not in norm_name and (not norm_cn or norm_cn not in norm_name):
+            continue
+        infohash = (item.findtext(f'{{{NYAA_NS}}}infoHash') or '').strip()
+        seeds = item.findtext(f'{{{NYAA_NS}}}seeders')
+        size_bytes = _parse_human_size(item.findtext(f'{{{NYAA_NS}}}size') or '')
+        if not infohash or not size_bytes:
+            continue
+        is_tv = bool(re.search(r'S\d{1,2}E\d{1,3}|EP?\d{1,3}|第\d+集|\[\d{2,3}\]|全\d+集', name, re.I)) or meta.get('media_type') == 'tv'
+        out.append(_candidate(meta, 'Nyaa', name, infohash, size_bytes, seeds, tv=is_tv))
+    return _unique(out, 20)
+
+
+def dmhy(meta):
+    """DMHY (动漫花园) public Chinese RSS: subbed anime and Asian dramas."""
+    title = _title(meta.get('title') or '')
+    if len(normalize(title)) < 2:
+        return []
+    raw = _read('dmhy', {'keyword': title})
+    if b'<!DOCTYPE' in raw or b'<!ENTITY' in raw or b'\0' in raw:
+        raise ValueError('unexpected RSS declaration')
+    root = ET.fromstring(raw)
+    if root.tag != 'rss':
+        raise ValueError('invalid feed')
+    out = []
+    norm_t = normalize(title)
+    for item in root.findall('./channel/item')[:60]:
+        name = (item.findtext('title') or '').strip()
+        if not name or norm_t not in normalize(name):
+            continue
+        enc = item.find('enclosure')
+        if enc is None:
+            continue
+        enc_url = enc.get('url', '')
+        m = re.search(r'xt=urn:btih:([0-9a-fA-F]{40})', enc_url)
+        if not m:
+            continue
+        size = _number(enc.get('length')) or _parse_human_size(name)
+        if not size:
+            # Some DMHY feeds set length="0"; default fallback to 500 MiB estimated so it stays selectable
+            size = 500 * 1024 * 1024
+        is_tv = not re.search(r'剧场版|劇場版|电影|Movie', name, re.I)
+        cand = _candidate(meta, '动漫花园', name, m.group(1), size, None, tv=is_tv)
+        if cand and not _number(enc.get('length')):
+            cand['size_estimated'] = True
+        out.append(cand)
+    return _unique(out, 18)
+
+
+def knaben(meta):
+    """Knaben public read-only JSON meta-search (aggregates 1337x, RARBG, RuTracker, TPB, Nyaa)."""
+    title = _title(meta.get('original_title') or meta['title'])
+    if len(normalize(title)) < 2:
+        return []
+    query = f"{title} {meta['year']}".strip() if meta.get('year') and meta.get('media_type') != 'tv' else title
+    payload = {
+        'query': query,
+        'size': 40,
+        'order_by': 'seeders',
+        'order_direction': 'desc',
+        'hide_unsafe': True,
+        'hide_xxx': True,
+    }
+    data = json.loads(_post_json('knaben', payload))
+    hits = data.get('hits') if isinstance(data, dict) else []
+    if not isinstance(hits, list):
+        return []
+    out = []
+    norm_t = normalize(title)
+    for hit in hits[:40]:
+        if not isinstance(hit, dict):
+            continue
+        name = str(hit.get('title') or '').strip()
+        if not name or norm_t not in normalize(name):
+            continue
+        infohash = str(hit.get('hash') or '').strip()
+        if not infohash:
+            mag = str(hit.get('magnetUrl') or '')
+            m = re.search(r'xt=urn:btih:([0-9a-fA-F]{40})', mag)
+            infohash = m.group(1) if m else ''
+        is_tv = bool(re.search(r'S\d{1,2}E\d{1,3}|S\d{1,2}\b|Season\s*\d+', name, re.I)) or meta.get('media_type') == 'tv'
+        out.append(_candidate(
+            meta, 'Knaben', name, infohash,
+            hit.get('bytes'), hit.get('seeders'), tv=is_tv,
+        ))
     return _unique(out, 20)
 
 

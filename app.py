@@ -17,7 +17,7 @@ from urllib.parse import quote, urlparse
 
 import qrcode
 import qrcode.image.svg
-from flask import Flask, jsonify, redirect, render_template, request, send_file, session
+from flask import Flask, Response, jsonify, redirect, render_template, request, send_file, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from services import HTTP, OpenList, Quark, Searcher, ServiceError, detect_media_type, nas_root_for, normalize, safe_folder, parse_share, validate_filename, VIDEO_EXTENSIONS
@@ -32,15 +32,20 @@ from indexers import (
     quality_score,
 )
 from media import MediaCatalog, PROVIDERS, magnet_info, resource
+from mcp_server import handle_mcp_request
 from notifier import Notifier
 from organizer import (
+    SUBTITLE_EXTENSIONS,
     build_strm_url,
+    clean_subtitle_bytes,
     fetch_subtitle_bytes,
     parse_episode_info,
     search_subtitles,
+    srt_to_vtt,
     standardize_media_filename,
     strm_filename_for,
     upload_text_to_openlist,
+    write_nfo_and_poster,
 )
 from torrents import QBittorrent, TorrentWorkflow
 from scheduling import BAIDU_ACTIVE, BT_ACTIVE, next_download, next_export, next_start, queue_details
@@ -100,7 +105,7 @@ qbit = QBittorrent(CONFIG)
 lock = threading.RLock()
 launch_lock = threading.Lock()
 pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="movie-search")
-extra_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="supplement")
+extra_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="supplement")
 searches = {}
 candidates = {}
 login_attempts = {}
@@ -382,6 +387,9 @@ def bootstrap():
         notifications=notifier.public_config(),
         auto_rename=bool(studio_store.settings().get('auto_rename', False)),
         restore_disguised=bool(studio_store.settings().get('restore_disguised', True)),
+        auto_write_nfo=bool(studio_store.settings().get('auto_write_nfo', True)),
+        auto_clean_cloud=bool(studio_store.settings().get('auto_clean_cloud', False)),
+        mcp_enabled=bool(studio_store.mcp_token()),
         magnet_enabled=bool(CONFIG.get('qbittorrent_url')))
 
 
@@ -438,12 +446,18 @@ def library_files():
         raise ServiceError('片库目录路径无效')
     contents = openlist.files(path)
     videos = []
-    for item in contents[:100]:
+    subtitles = []
+    for item in contents[:150]:
         name = item.get('name', '')
         ext = Path(name).suffix.lower()
-        if item.get('is_dir') or (ext not in VIDEO_EXTENSIONS and ext != '.strm'):
+        if item.get('is_dir'):
             continue
         full = path.rstrip('/') + '/' + name
+        if ext in SUBTITLE_EXTENSIONS:
+            subtitles.append({'name': name, 'path': full, 'ext': ext})
+            continue
+        if ext not in VIDEO_EXTENSIONS and ext != '.strm':
+            continue
         videos.append({
             'name': name,
             'size': item.get('size', 0),
@@ -452,7 +466,78 @@ def library_files():
             'tags': parse_release_tags(name),
             'stream_path': '/d' + '/'.join(quote(seg) for seg in full.split('/')),
         })
-    return jsonify(path=path, files=videos)
+    return jsonify(path=path, files=videos, subtitles=subtitles)
+
+
+@app.get('/api/library/subtitle')
+@authenticated
+def library_subtitle():
+    path = request.args.get('path', '').strip()
+    roots = [nas_root_for(CONFIG, 'movie'), nas_root_for(CONFIG, 'tv')]
+    if (not path or not any(path.startswith(r + '/') for r in roots)
+            or '..' in path.split('/') or '\\' in path
+            or Path(path).suffix.lower() not in SUBTITLE_EXTENSIONS):
+        raise ServiceError('字幕路径无效')
+    encoded = '/'.join(quote(seg) for seg in path.split('/'))
+    url = openlist.base + '/d' + encoded
+    try:
+        with openlist.http.session().get(url, headers={'Authorization': openlist.token}, timeout=(5, 15), stream=True) as resp:
+            if resp.status_code != 200:
+                raise ServiceError('无法读取 NAS 字幕文件')
+            buf = bytearray()
+            for chunk in resp.iter_content(16384):
+                buf.extend(chunk)
+                if len(buf) > 4 * 1024 * 1024:
+                    raise ServiceError('字幕文件过大')
+    except ServiceError:
+        raise
+    except Exception:
+        raise ServiceError('读取 NAS 字幕失败') from None
+    vtt = srt_to_vtt(bytes(buf))
+    return Response(vtt, mimetype='text/vtt; charset=utf-8', headers={'Cache-Control': 'private, max-age=300'})
+
+
+@app.get('/api/qr')
+@authenticated
+def generate_qr():
+    text = str(request.args.get('text') or '').strip()
+    if not text or len(text) > 1000 or not text.startswith(('http://', 'https://')):
+        raise ServiceError('二维码地址仅支持 http / https 链接')
+    image = qrcode.make(text, image_factory=qrcode.image.svg.SvgPathImage)
+    data = io.BytesIO()
+    image.save(data)
+    data.seek(0)
+    return send_file(data, mimetype='image/svg+xml')
+
+
+@app.get('/api/playback/progress')
+@authenticated
+def get_playback_progress():
+    return jsonify(items=studio_store.list_progress(24))
+
+
+@app.post('/api/playback/progress')
+@authenticated
+def save_playback_progress():
+    body = request.get_json(silent=True) or {}
+    item = studio_store.save_progress(
+        path=body.get('path', ''),
+        title=body.get('title', ''),
+        position=body.get('position', 0),
+        duration=body.get('duration', 0),
+        parent_path=body.get('parent_path', ''),
+        poster=body.get('poster', ''),
+        media_type=body.get('media_type', 'movie'),
+    )
+    return jsonify(ok=True, item=item)
+
+
+@app.post('/api/playback/progress/delete')
+@authenticated
+def delete_playback_progress():
+    body = request.get_json(silent=True) or {}
+    studio_store.delete_progress(body.get('path', ''))
+    return jsonify(ok=True)
 
 
 def add_candidates(sid, results):
@@ -571,6 +656,12 @@ def find_versions(sid, meta):
             # A directly typed English show can lack a Douban series classification.
             if not meta.get('original_title') and re.search('[A-Za-z]', meta['title']):
                 extras[extra_pool.submit(extra_sources.series, meta)] = 'EZTV'
+    if CONFIG.get('extended_public_indexes', bool(CONFIG.get('pansou_url'))):
+        extras[extra_pool.submit(extra_sources.knaben, meta)] = 'Knaben'
+        extras[extra_pool.submit(extra_sources.nyaa, meta)] = 'Nyaa'
+        extras[extra_pool.submit(extra_sources.dmhy, meta)] = '动漫花园'
+        if meta.get('media_type') != 'tv':
+            extras[extra_pool.submit(extra_sources.yts, meta)] = 'YTS'
     pending = {**primary, **extras}
     catalog_links, main, additional = [], [], []
     deadline = time.monotonic() + 55
@@ -905,7 +996,7 @@ def list_indexers():
 @authenticated
 def add_indexer():
     body = request.get_json(silent=True) or {}
-    items = indexers.add(body.get('name', ''), body.get('url', ''), body.get('apikey', ''))
+    items = indexers.add(body.get('name', ''), body.get('url', ''), body.get('apikey', ''), kind=body.get('kind', 'torznab'))
     return jsonify(indexers=items)
 
 
@@ -913,7 +1004,7 @@ def add_indexer():
 @authenticated
 def test_indexer():
     body = request.get_json(silent=True) or {}
-    return jsonify(indexers.test_indexer(body.get('url', ''), body.get('apikey', '')))
+    return jsonify(indexers.test_indexer(body.get('url', ''), body.get('apikey', ''), kind=body.get('kind', 'torznab')))
 
 
 @app.post('/api/indexers/<iid>/delete')
@@ -1504,6 +1595,28 @@ def watch_jobs():
                                     final_name = std_name
                             except Exception:
                                 pass
+                        if st_cfg.get("auto_write_nfo", True):
+                            try:
+                                write_nfo_and_poster(
+                                    openlist, job["destination"],
+                                    job.get("batch_title") or job.get("title", ""),
+                                    year=job.get("year", ""),
+                                    media_type=job.get("media_type", "movie"),
+                                    poster_url=job.get("poster", ""),
+                                )
+                            except Exception:
+                                pass
+                        if (st_cfg.get("auto_clean_cloud", False)
+                                and (job.get("candidate") or {}).get("kind") == "share"
+                                and job.get("source_fid")):
+                            try:
+                                eng = job.get("engine")
+                                if eng == "quark":
+                                    quark.delete_file(job["source_fid"])
+                                elif eng == "115":
+                                    p115.delete_file(job["source_fid"])
+                            except Exception:
+                                log.info("cloud relay cleanup deferred for job %s", job.get("id"))
                         outcome = dict(status="complete", filename=final_name, progress=100, speed=0, eta=0, finished_at=now)
                 elif task.get("error") or task["state"] not in {0, 1}:
                     done = openlist.done()
@@ -1921,6 +2034,17 @@ def create_strm():
         strm_url = build_strm_url(public_ol, remote_path)
         saved_path = upload_text_to_openlist(openlist, target_dir, strm_name, (strm_url + "\n").encode("utf-8"))
         created.append({"filename": strm_name, "path": saved_path})
+    if st_cfg.get("auto_write_nfo", True) and selected:
+        try:
+            write_nfo_and_poster(
+                openlist, dest_dir,
+                selected[0].get("title", "") or base_label,
+                year=selected[0].get("year", ""),
+                media_type=mtype,
+                poster_url=selected[0].get("poster", ""),
+            )
+        except Exception:
+            pass
     return jsonify(ok=True, created=len(created), destination=dest_dir, files=created)
 
 
@@ -1965,9 +2089,46 @@ def api_subtitles_save():
     parent_dir = video_path.rsplit("/", 1)[0]
     video_name = video_path.rsplit("/", 1)[1]
     sub_filename = validate_filename(Path(video_name).stem + ".zh" + ext)
-    data = fetch_subtitle_bytes(sub_url)
+    data = clean_subtitle_bytes(fetch_subtitle_bytes(sub_url))
     saved_path = upload_text_to_openlist(openlist, parent_dir, sub_filename, data)
     return jsonify(ok=True, filename=sub_filename, path=saved_path)
+
+
+@app.post("/api/mcp/token")
+@authenticated
+def manage_mcp_token():
+    body = request.get_json(silent=True) or {}
+    clear = bool(body.get("clear", False))
+    token = studio_store.rotate_mcp_token(clear=clear)
+    return jsonify(ok=True, enabled=bool(token), token=token)
+
+
+@app.post("/api/mcp")
+def mcp_endpoint():
+    expected = studio_store.mcp_token()
+    if not expected:
+        return jsonify(error="MCP 接口尚未启用，请在映仓「连接与设置」中生成访问令牌"), 403
+    auth = request.headers.get("Authorization", "")
+    provided = auth[7:].strip() if auth.startswith("Bearer ") else ""
+    if not provided or not secrets.compare_digest(provided, expected):
+        return jsonify(error="MCP 鉴权失败"), 401
+    payload = request.get_json(silent=True) or {}
+    def _check_lib(q):
+        nq = normalize(q)
+        return [
+            {"name": x["name"], "path": x["path"], "media_type": x["media_type"]}
+            for x in _cached_library_entries()
+            if nq and (nq in x["norm"] or x["norm"] in nq)
+        ]
+    hooks = {
+        "check_library": _check_lib,
+        "create_search": lambda q: create_search(q),
+        "search_snapshot": search_snapshot,
+        "list_jobs": studio_jobs,
+        "list_watchlist": studio_store.items,
+        "add_watchlist": studio_store.add,
+    }
+    return jsonify(handle_mcp_request(payload, hooks))
 
 
 @app.post("/api/studio/items/<item_id>/follow")

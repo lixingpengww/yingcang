@@ -308,6 +308,18 @@ class P115:
             time.sleep(1)
         raise ServiceError("115 转存后未找到选中的影片，请稍后重试")
 
+    def delete_file(self, fid):
+        """Move a single temporary transferred file in 115 relay folder to recycle bin."""
+        if not fid:
+            return False
+        result = self.http.json(
+            "POST",
+            "https://webapi.115.com/rb/delete",
+            data={"fid[0]": str(fid), "ignore_warn": "1"},
+            headers=self._headers(),
+        )
+        return bool(result.get("state"))
+
     def _uid(self):
         m = re.search(r"(?:^|;\s*)UID=([0-9]+)_", self.cookie())
         if not m:

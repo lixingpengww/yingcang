@@ -295,6 +295,13 @@ class Quark:
             raise ServiceError("转存后未找到选中的影片")
         return selected["fid"], folder, selected["file_name"]
 
+    def delete_file(self, fid):
+        """Delete a single temporary transferred file from the user's Quark relay folder."""
+        if not fid or not isinstance(fid, str):
+            return False
+        self.request("/file/delete", {"action_type": 2, "filelist": [fid], "exclude_fids": []})
+        return True
+
 
 class OpenList:
     def __init__(self, base, token):

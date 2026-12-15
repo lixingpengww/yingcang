@@ -102,15 +102,16 @@ flowchart LR
 
 | 模块 | 能力说明 |
 |---|---|
-| **多源并发聚合** | 个人夸克 / 115 / 百度网盘、可选小雅目录、[PanSou](https://github.com/fish2018/pansou) 聚合、Torznab 索引器，内置 APIBay / TVmaze+EZTV / 蜜柑计划 RSS 轻量补查 |
-| **影片详情与已入库提示** | 发现页点击海报先弹出豆瓣简介、评分、主演与**实时 NAS 已入库状态核验**，已入库可直接跳转播放 |
+| **多源并发聚合** | 个人夸克 / 115 / 百度网盘、可选小雅目录、[PanSou](https://github.com/fish2018/pansou) 聚合、Torznab & **自定义搜索 RSS**，内置 **YTS、Knaben 多站聚合、APIBay、EZTV、蜜柑计划、Nyaa 与动漫花园 DMHY** |
+| **影片详情与已入库提示** | 发现页点击海报先弹出豆瓣简介、评分、主演与**实时 NAS 已入库状态核验**，已入库可直接跳转播放；支持顶部**日间 / 夜间双主题切换** |
 | **方格选集 & 整季合集** | 电视剧同目录多集自动折叠为整季合集卡，抽屉默认采用 `01~40` 方格选集，支持**反选**、**`11-40` 区间快捷勾选**与文件名列表切换；点击下载留在当前页不跳走 |
 | **连载剧增量追更** | 想看片单支持为剧集绑定夸克 / 115 / 百度分享链接，自动过滤预告片与广告、增量识别新集，并可开启发现新集自动入队 |
-| **自动规范命名 & 防和谐还原** | 可选在入库后自动按 `剧名 S01E01.mkv` / `电影名 (年份).mkv` 规范命名，便于 Infuse / Kodi / Jellyfin 刮削，并自动还原 `.zip` / `.mkv1` 等防和谐后缀 |
+| **入库全自动整理** | 可选开启刮削命名（`剧名 S01E01.mkv`）、防和谐后缀还原（`.zip`/`.mkv1` → `.mkv`）、**自动写入 `movie.nfo`/`tvshow.nfo` 与 `poster.jpg`**，以及**入库后自动清理夸克/115 临时转存副本** |
 | **零盘占用 `.strm` 秒播** | 支持单集或整季一键生成 `.strm` 文件写入 NAS（不占用本地硬盘空间），配套 `/api/stream/302` 直链跳转接口 |
-| **中文字幕一键存 NAS** | 在片库播放弹窗中一键检索公开字幕库，点击「存到 NAS」自动保存为同名 `.zh.srt/.ass` 到视频同目录 |
-| **多渠道推送通知** | 内置 Bark、Home Assistant、Telegram Bot 与通用 Webhook，入库完成、下载失败或网盘登录过期自动推送，并支持底部悬浮下载状态条 |
-| **零门槛网页初始化** | 首次无配置启动自动进入 Web Setup Wizard，可视化测试 OpenList 连通性并生成安全加密配置；容器内置 `su-exec` 非 root 降权运行 |
+| **网页播放与电视扫码联动** | 片库顶部「继续观看」续播进度、**自动加载 NAS 同目录 `.srt/.vtt` 外挂字幕**（编码纠偏+清洗）、倍速与自动下一集；支持**扫码给手机/电视播**与 **WebDAV 扫码挂载**（兼容 MarcoMovie / Infuse / Kodi） |
+| **中文字幕一键存 NAS** | 在片库播放弹窗中一键检索公开字幕库，自动统一 UTF-8 编码并清洗广告行后存为同名 `.zh.srt/.ass` 到 NAS |
+| **多渠道通知 & AI MCP** | 内置 Bark、Home Assistant、Telegram Bot 与通用 Webhook 推送；内置轻量 **`POST /api/mcp`** 接口，供 Claude / Cursor / Antigravity 直连查片库与搜片 |
+| **零门槛初始化与一键脚本** | 提供 `install.sh` 一键部署（支持 `GH_PROXY` / `IMAGE_PROXY` 国内加速）、首次启动 Web Setup Wizard、容器 `su-exec` 非 root 降权与 CI 自动化隐私防泄露检查 |
 
 ---
 
@@ -132,20 +133,26 @@ flowchart LR
 
 ---
 
-## 🚀 手动快速开始
+## 🚀 一键脚本 / 手动快速开始
 
-支持 **GHCR 多架构预构建镜像（`linux/amd64` & `linux/arm64`）** + **首次启动网页配置向导**，无需手写密码哈希，3 条命令即可跑起来（完整图文与排错请见 **[DEPLOY.md](./DEPLOY.md)**）：
+支持 **一行命令安装更新（兼容国内镜像加速）** + **GHCR 多架构预构建镜像（`linux/amd64` & `linux/arm64`）** + **首次启动网页配置向导**（完整图文与排错请见 **[DEPLOY.md](./DEPLOY.md)**）：
 
 ```bash
-# 1. 克隆仓库并准备目录
+# 方式一：一行命令一键部署 / 无损更新（绝不覆盖你的 config.json）
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/lixingpengww/yingcang/main/install.sh)"
+
+# 如国内网络拉取 GitHub / GHCR 较慢，可加代理与镜像加速前缀：
+# GH_PROXY=https://ghfast.top/ IMAGE_PROXY=ghcr.nju.edu.cn bash -c "$(curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/lixingpengww/yingcang/main/install.sh)"
+```
+
+或手动克隆使用 Docker Compose：
+
+```bash
 git clone https://github.com/lixingpengww/yingcang.git yingcang
 cd yingcang
 mkdir -p data secrets search-cache torrent-cache
 cp pansou.env.example pansou.env
-
-# 2. 拉取预构建多架构镜像并启动（或加 --build 本地构建）
-docker compose pull
-docker compose up -d
+docker compose pull && docker compose up -d
 ```
 
 启动后浏览器直接打开 `http://<你的设备IP>:8091`：
@@ -170,24 +177,28 @@ docker compose up -d
 ├── extra_sources.py       # 轻量公开电影/剧集/新番磁力补查
 ├── media.py               # 豆瓣发现、海报缓存代理与体积解析
 ├── studio.py              # 想看片单、豆瓣 UID 同步、连载追更与定时巡检
-├── organizer.py           # 刮削规范命名、防和谐后缀还原、STRM 生成与字幕检索
+├── organizer.py           # 刮削规范命名、NFO/海报生成、防和谐还原、STRM 与字幕转换清洗
 ├── notifier.py            # Bark / Home Assistant / Telegram / Webhook 消息推送
+├── mcp_server.py          # 轻量 JSON-RPC 2.0 AI MCP 服务端（查片库/搜片/想看）
 ├── scheduling.py          # 下载与 NAS 转存队列调度器
+├── install.sh & uninstall.sh # 一键安装/更新/卸载脚本（支持国内镜像加速）
 ├── entrypoint.sh          # Docker 非 root 降权启动入口 (su-exec)
-├── templates/ & static/   # 零构建响应式 Web 界面 + 首次初始化向导
+├── scripts/privacy_check.py  # CI 自动化隐私防泄露检查门禁
+├── templates/ & static/   # 零构建响应式 Web 界面（日间/夜间双主题 + 初始化向导）
 ├── docs/screenshots/      # 界面预览截图
 ├── tests/                 # 自动化单元测试套件
 ├── .github/workflows/     # GitHub Actions CI & GHCR 多架构镜像自动发布
 ├── Dockerfile & compose.yaml
-├── CHANGELOG.md
+├── CHANGELOG.md & SECURITY.md & DISCLAIMER.md
 ├── config.example.json
 └── pansou.env.example
 ```
 
-## 🧪 运行测试
+## 🧪 运行测试与隐私检查
 
 ```bash
 pip install -r requirements.txt
+python scripts/privacy_check.py
 python -m unittest discover -s tests -v
 ```
 
@@ -199,6 +210,10 @@ python -m unittest discover -s tests -v
 - **[OpenListTeam/OpenList](https://github.com/OpenListTeam/OpenList)**：网盘挂载与 NAS 文件直传的核心存储网关
 - **[jxxghp/MoviePilot](https://github.com/jxxghp/MoviePilot)**：影视发行标签识别、刮削命名规范、剧集选集交互与多渠道通知思路参考
 - **[maoyinglong/fnos-strm-autopilot](https://github.com/maoyinglong/fnos-strm-autopilot)**：想看片单、定时巡检、`.strm` 秒播与确认选版本工作流参考
+- **[cropflre/nowen-video](https://github.com/cropflre/nowen-video)**：网页续播、外挂字幕挂载、NFO/海报写入、双主题与内置 MCP 接口设计参考
+- **[monlor/docker-xiaoya](https://github.com/monlor/docker-xiaoya)**：一键安装更新脚本（`GH_PROXY`/`IMAGE_PROXY`）与网盘中转目录自动清理思路参考
+- **[Pilipala9919/MarcoMovie](https://github.com/Pilipala9919/MarcoMovie)**：多端 WebDAV 扫码直绑体验、开源安全声明与公开内容防泄露检查参考
+- **[qicfan/qmediasync](https://github.com/qicfan/qmediasync)**：网盘 STRM 同步、302 播放与元数据管理思路参考
 - **[Prowlarr/Prowlarr](https://github.com/Prowlarr/Prowlarr)** & **[Jackett/Jackett](https://github.com/Jackett/Jackett)**：Torznab 索引器协议标准与做种数聚合参考
 - **[qbittorrent/qBittorrent](https://github.com/qbittorrent/qBittorrent)**：稳定可靠的 BT / 磁力下载引擎
 - **[jellyfin/jellyfin](https://github.com/jellyfin/jellyfin)**：家庭媒体库目录结构、字幕命名与原画直出播放体验参考

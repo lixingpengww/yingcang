@@ -28,6 +28,9 @@ jobs:
       - name: Install Python dependencies
         run: pip install --no-cache-dir -r requirements.txt
 
+      - name: Run privacy & secret leak check
+        run: python scripts/privacy_check.py
+
       - name: Run Python unit test suite
         run: python -m unittest discover -s tests -v
 
